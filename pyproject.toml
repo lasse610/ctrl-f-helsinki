@@ -1,0 +1,17 @@
+[project]
+name = "ctrl-f-helsinki"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pillow>=10",
+    "torch>=2.5",
+    "torchvision>=0.20",
+    "transformers>=4.56",
+    "shapely>=2",
+    "pyproj>=3.6",
+    "scipy>=1.14",
+]
+
+[tool.uv]
+package = false

@@ -1,0 +1,12 @@
+[package]
+name = "ctrl-f-server"
+version = "0.1.0"
+edition = "2021"
+
+# Zero external crates: pure Rust `std` only.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
