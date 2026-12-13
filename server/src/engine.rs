@@ -698,15 +698,33 @@ impl QueryEngine {
                     base_sc.extend_from_slice(&ex_sc);
                 }
             }
+            let pos_set: HashSet<u32> = req.pos_ids.iter().map(|&id| id as u32).collect();
+            let neg_set: HashSet<u32> = req.neg_ids.iter().map(|&id| id as u32).collect();
             let pos_sim = if has_pos { db.max_proto_sim(&self.pool, &cand, &req.pos_ids) } else { vec![0.0; cand.len()] };
             let neg_sim = if has_neg { db.max_proto_sim(&self.pool, &cand, &req.neg_ids) } else { vec![0.0; cand.len()] };
             let mut sc = Vec::with_capacity(cand.len());
             for k in 0..cand.len() {
+                let id = cand[k];
+                if neg_set.contains(&id) {
+                    sc.push(if is_prob { 0.0 } else { -10.0 });
+                    continue;
+                }
+                if pos_set.contains(&id) {
+                    sc.push(if is_prob { 0.995 } else { base_sc[k].max(8.0) });
+                    continue;
+                }
                 let boost = if has_pos { 7.0 * (pos_sim[k] - 0.50).max(0.0) } else { 0.0 };
                 let penalty = if has_neg { 9.0 * (neg_sim[k] - 0.42).max(0.0) } else { 0.0 };
                 if is_prob {
                     let p = base_sc[k].clamp(1e-5, 1.0 - 1e-5);
-                    sc.push(sigmoid((p / (1.0 - p)).ln() + boost - penalty));
+                    let text_refined = sigmoid((p / (1.0 - p)).ln() + boost - penalty);
+                    // Direct prototype recall lifts missed lookalikes even when initial text logit was low.
+                    let proto_refined = if has_pos {
+                        sigmoid(10.0 * (pos_sim[k] - 0.68) - penalty)
+                    } else {
+                        0.0
+                    };
+                    sc.push(text_refined.max(proto_refined));
                 } else {
                     sc.push(base_sc[k] + 0.4 * boost - 0.6 * penalty);
                 }

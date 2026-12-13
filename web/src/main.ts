@@ -358,6 +358,7 @@ async function runSearch(opts: RunSearchOptions = {}): Promise<void> {
     syncTopBar(true);
     renderDrawer();
     scheduleDraw();
+    void refreshViewMatches();
     scheduleViewportFetches();
 
     if (opts.flyTarget) {
@@ -565,12 +566,15 @@ function stepMatch(delta: number): void {
 }
 
 function addFeedback(id: number, positive: boolean): void {
+  rareMode = false;
   if (positive) {
     if (!posIds.includes(id)) posIds.push(id);
     negIds = negIds.filter((x) => x !== id);
+    showToast('Added + Yes example');
   } else {
     if (!negIds.includes(id)) negIds.push(id);
     posIds = posIds.filter((x) => x !== id);
+    showToast('Excluded − No example');
   }
   renderExampleStrip();
   void runSearch({ autoFly: false });

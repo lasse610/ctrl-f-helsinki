@@ -63,8 +63,27 @@ export function updateScaleBar(cam, lineEl, textEl) {
     textEl.textContent = chosen >= 1000 ? `${chosen / 1000} km` : `${chosen} m`;
 }
 export function hitTestMatch(cam, matches, sx, sy) {
+    // First check exact polygon/bbox containment so adjacent parked objects never steal clicks.
+    let contained = null;
+    for (const m of matches) {
+        const [x0, y0, x1, y1] = m.bbox_wgs;
+        const [sx0, sy0] = llToScreen(cam, x0, y1);
+        const [sx1, sy1] = llToScreen(cam, x1, y0);
+        if (sx >= sx0 - 2 && sx <= sx1 + 2 && sy >= sy0 - 2 && sy <= sy1 + 2) {
+            if (m.poly.length >= 3) {
+                const pts = m.poly.map(([lo, la]) => llToScreen(cam, lo, la));
+                if (!pointInPoly(sx, sy, pts))
+                    continue;
+            }
+            if (!contained || m.area < contained.area)
+                contained = m;
+        }
+    }
+    if (contained)
+        return contained;
+    // Fall back to tight dot-hit radius for zoomed-out markers.
     let best = null;
-    let bestDist = 16;
+    let bestDist = 10;
     for (const m of matches) {
         const [mx, my] = llToScreen(cam, m.lon, m.lat);
         const d = Math.hypot(mx - sx, my - sy);
