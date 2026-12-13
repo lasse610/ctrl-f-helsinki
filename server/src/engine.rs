@@ -8,7 +8,7 @@
 //!     and `SpatialGrid` joins live here behind a small interface; Neyman-stratified counting
 //!     lives in `count.rs` and HTTP wire encoding lives in `wire.rs`.
 
-use crate::cfobj::{CfObj, FULL_DIMS, PCA_DIMS};
+use crate::cfobj::{CfObj, FULL_DIMS, PCA_DIMS, Stage1Calib, Stage1Filter, Stage1Strata};
 use crate::cftxt::Siglip2Text;
 use crate::count::{CountDrawResponse, CountInitResponse, CountStore, XorShift64};
 use crate::geo::{SpatialGrid, Tm35Affine, point_in_poly_f64, tm35_to_wgs84, wgs84_to_tm35};
@@ -100,6 +100,7 @@ struct QuerySession {
     label: String,
     ids: Vec<u32>,
     scores: Vec<f32>,
+    s1_strata: Option<Stage1Strata>,
     is_prob: bool,
     mode: String,
     suggested_th: f32,
@@ -347,7 +348,7 @@ impl QueryEngine {
         let mut chosen: Vec<(usize, f32)> = Vec::new();
 
         if sess.is_prob {
-            for (lo, hi, want) in [(0.80f32, 1.01f32, 4usize), (0.45, 0.80, 4), (0.18, 0.45, 4)] {
+            for (bi, (lo, hi, want)) in [(0.80f32, 1.01f32, 4usize), (0.45, 0.80, 4), (0.18, 0.45, 4)].into_iter().enumerate() {
                 let mut pool: Vec<usize> = sess.scores.iter().enumerate()
                     .filter(|&(_, &s)| s >= lo && s < hi).map(|(k, _)| k).collect();
                 rng.shuffle(&mut pool);
@@ -358,6 +359,22 @@ impl QueryEngine {
                         chosen.push((oi, sess.scores[k]));
                         got += 1;
                         if got >= want { break; }
+                    }
+                }
+                // On dense truncated queries where Stage-2 top-K doesn't reach middle/tail bands,
+                // top up active-learning cards from the uncapped Stage-1 reservoir strata.
+                if got < want {
+                    if let Some(s1) = &sess.s1_strata {
+                        let mut rpool = s1.samples[bi].clone();
+                        rng.shuffle(&mut rpool);
+                        for (id, sv) in rpool {
+                            let oi = id as usize;
+                            if seen.insert(oi) {
+                                chosen.push((oi, sv));
+                                got += 1;
+                                if got >= want { break; }
+                            }
+                        }
                     }
                 }
             }
@@ -391,12 +408,12 @@ impl QueryEngine {
     }
 
     pub fn count_init(&self, sid: &str) -> Option<CountInitResponse> {
-        let (label, is_prob, ids, scores) = {
+        let (label, is_prob, ids, scores, s1_strata) = {
             let q = self.q_sessions.lock().unwrap();
             let s = q.iter().find(|s| s.sid == sid)?;
-            (s.label.clone(), s.is_prob, s.ids.clone(), s.scores.clone())
+            (s.label.clone(), s.is_prob, s.ids.clone(), s.scores.clone(), s.s1_strata.clone())
         };
-        Some(self.counts.init(label, is_prob, ids, scores, self.db.meta()))
+        Some(self.counts.init(label, is_prob, &ids, &scores, s1_strata.as_ref(), self.db.meta()))
     }
 
     pub fn count_draw(&self, csid: &str, alloc: &HashMap<String, usize>) -> Option<CountDrawResponse> {
@@ -421,27 +438,59 @@ impl QueryEngine {
 
     // --- Internal scoring & ranking helpers ---
 
-    fn score_2stage(&self, db: &CfObj, q_fg: &[f32; FULL_DIMS], q_ctx: &[f32; FULL_DIMS], want_each: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
+    #[inline]
+    fn stage1_want(db: &CfObj, want_each: usize) -> usize {
+        if db.n() > 500_000 { 5_000.min(want_each) } else { 2_000.min(want_each) }
+    }
+
+    #[inline]
+    fn make_filter<'a>(&'a self, req: &SearchRequest, exclude: &'a [u32]) -> Stage1Filter<'a> {
+        Stage1Filter {
+            in_border: &self.in_border,
+            min_area: req.min_area,
+            max_area: req.max_area,
+            exclude,
+        }
+    }
+
+    fn score_2stage(
+        &self,
+        db: &CfObj,
+        q_fg: &[f32; FULL_DIMS],
+        q_ctx: &[f32; FULL_DIMS],
+        want_each: usize,
+        filter: &Stage1Filter<'_>,
+        calib_prob: bool,
+    ) -> TwoStageResult {
         // 4-bit PCA-256 hits 100% Top-50 at 2,000; allow up to 5,000 on citywide (>500k) indexes so dense
         // queries like "bright red car" or "solar panels" aren't truncated at 2,000.
-        let want = if db.n() > 500_000 { 5_000.min(want_each) } else { 2_000.min(want_each) };
+        let want = Self::stage1_want(db, want_each);
         let (qf_p, bf) = CfObj::project_query(q_fg, db.mu_fg(), db.proj_fg());
         let (qc_p, bc) = CfObj::project_query(q_ctx, db.mu_ctx(), db.proj_ctx());
-        let mut cand = db.stage1_sq4_top_k(&self.pool, false, &qf_p, want);
-        cand.extend_from_slice(&db.stage1_sq4_top_k(&self.pool, true, &qc_p, want));
+        let (fg_calib, ctx_calib) = if calib_prob {
+            let ls = db.hdr.logit_scale;
+            let lb = db.hdr.logit_bias;
+            (Stage1Calib::prob(ls, ls * bf + lb), Stage1Calib::prob(ls, ls * bc + lb))
+        } else {
+            let sd_f = pca_proj_std(&qf_p, db.eig_fg());
+            let sd_c = pca_proj_std(&qc_p, db.eig_ctx());
+            (Stage1Calib::zscore(1.0 / sd_f, 0.0), Stage1Calib::zscore(1.0 / sd_c, 0.0))
+        };
+        let r_fg = db.stage1_sq4_scan(&self.pool, false, &qf_p, want, filter, Some(&fg_calib));
+        let r_ctx = db.stage1_sq4_scan(&self.pool, true, &qc_p, want, filter, Some(&ctx_calib));
+        let mut cand = r_fg.ids;
+        cand.extend_from_slice(&r_ctx.ids);
         cand.sort_unstable();
         cand.dedup();
         let (sf, sc) = db.stage2_rerank_dual(&self.pool, &cand, &qf_p, bf, &qc_p, bc);
-        (cand, sf, sc)
+        TwoStageResult { cand, sf, sc, fg_s1: r_fg.strata, ctx_s1: r_ctx.strata }
     }
 
     fn city_z(&self, db: &CfObj, cand: &[u32], w_fg: &[f32; PCA_DIMS], w_ctx: &[f32; PCA_DIMS], ctx_w: f32) -> Vec<f32> {
         // Candidates were just faulted into OS page cache by Stage 2 -> read directly via mmap (zero syscalls!).
         let (sf, sc) = db.stage2_rerank_dual_mmap(&self.pool, cand, w_fg, 0.0, w_ctx, 0.0);
-        let eig_f = db.eig_fg();
-        let eig_c = db.eig_ctx();
-        let sd_f = (w_fg.iter().zip(eig_f).map(|(&w, &e)| (w as f64) * (w as f64) * (e as f64)).sum::<f64>() + 1e-8).sqrt() as f32;
-        let sd_c = (w_ctx.iter().zip(eig_c).map(|(&w, &e)| (w as f64) * (w as f64) * (e as f64)).sum::<f64>() + 1e-8).sqrt() as f32;
+        let sd_f = pca_proj_std(w_fg, db.eig_fg());
+        let sd_c = pca_proj_std(w_ctx, db.eig_ctx());
         let fg_w = 1.0 - ctx_w;
         sf.iter().zip(&sc).map(|(&a, &b)| fg_w * (a / sd_f) + ctx_w * (b / sd_c)).collect()
     }
@@ -458,15 +507,15 @@ impl QueryEngine {
         (fuse_fg_ctx(&pf, &pc, w_ctx), w_ctx)
     }
 
-    fn score_single_text(&self, db: &CfObj, expr: &str, use_qe: bool) -> (Vec<u32>, Vec<f32>, bool, String) {
-        let (tv, is_contrastive) = self.embed_contrastive(expr);
-        let (cand, cf, cc) = self.score_2stage(db, &tv, &tv, 8_000);
-        if is_contrastive {
-            let (wf, _) = CfObj::project_query(&tv, db.mu_fg(), db.proj_fg());
-            let (wc, _) = CfObj::project_query(&tv, db.mu_ctx(), db.proj_ctx());
-            let z = self.city_z(db, &cand, &wf, &wc, 0.35);
-            return (cand, z, false, "algebra".into());
-        }
+    /// Adaptive `fg/ctx` fusion + optional spatial-diverse Whitened-QE over already-reranked Stage-2 candidates.
+    fn finalize_text_stage2(
+        &self,
+        db: &CfObj,
+        cand: &[u32],
+        cf: &[f32],
+        cc: &[f32],
+        use_qe: bool,
+    ) -> (Vec<f32>, f32, String) {
         let ls = db.hdr.logit_scale;
         let lb = db.hdr.logit_bias;
         let pf: Vec<f32> = cf.iter().map(|&c| sigmoid(ls * c + lb)).collect();
@@ -475,7 +524,7 @@ impl QueryEngine {
         let sc0 = fuse_fg_ctx(&pf, &pc, w_ctx);
         let mode = if w_ctx >= 0.20 { format!("text (ctx-w={w_ctx:.2})") } else { "text".into() };
         if !use_qe || cand.is_empty() {
-            return (cand, sc0, true, mode);
+            return (sc0, w_ctx, mode);
         }
 
         // Spatial-diverse Whitened-QE seed selection (up to 20 seeds >= 0.45, >= 15 m apart)
@@ -497,7 +546,7 @@ impl QueryEngine {
             }
         }
         if seeds.len() < 5 {
-            return (cand, sc0, true, mode);
+            return (sc0, w_ctx, mode);
         }
 
         let w_sum: f32 = seeds.iter().map(|&(_, w)| w).sum::<f32>() + 1e-12;
@@ -523,9 +572,34 @@ impl QueryEngine {
 
         // Rerank the existing Stage-1 candidate pool directly (98.3% Top-50 parity, zero 2nd Stage-1/SSD wave!).
         let qe_ctx_w = (0.15 + 0.75 * w_ctx).clamp(0.15, 0.90);
-        let z_vis = self.city_z(db, &cand, &wf_p, &wc_p, qe_ctx_w);
+        let z_vis = self.city_z(db, cand, &wf_p, &wc_p, qe_ctx_w);
         let probs = calibrate_blend_to_probs(&sc0, &z_vis, 0.28);
-        (cand, probs, true, format!("{mode}+QE"))
+        (probs, w_ctx, format!("{mode}+QE"))
+    }
+
+    fn score_single_text(
+        &self,
+        db: &CfObj,
+        expr: &str,
+        use_qe: bool,
+        filter: &Stage1Filter<'_>,
+    ) -> (Vec<u32>, Vec<f32>, bool, String, f32, Option<Stage1Strata>) {
+        let want = Self::stage1_want(db, 8_000);
+        let (tv, is_contrastive) = self.embed_contrastive(expr);
+        let TwoStageResult { cand, sf: cf, sc: cc, fg_s1, ctx_s1 } =
+            self.score_2stage(db, &tv, &tv, 8_000, filter, !is_contrastive);
+        if is_contrastive {
+            let (wf, _) = CfObj::project_query(&tv, db.mu_fg(), db.proj_fg());
+            let (wc, _) = CfObj::project_query(&tv, db.mu_ctx(), db.proj_ctx());
+            let z = self.city_z(db, &cand, &wf, &wc, 0.35);
+            let s1 = fg_s1.filter(|s| s.total() > want);
+            return (cand, z, false, "algebra".into(), 0.35, s1);
+        }
+        let (probs, w_ctx, mode) = self.finalize_text_stage2(db, &cand, &cf, &cc, use_qe);
+        // Only activate uncapped Stage-1 streaming strata when the query actually overflowed the Stage-1 top-K cap;
+        // rare/medium queries keep exact Stage-2 spatially-deduplicated strata.
+        let s1 = (if w_ctx >= 0.50 { ctx_s1 } else { fg_s1 }).filter(|s| s.total() > want);
+        (cand, probs, true, mode, w_ctx, s1)
     }
 
     fn score_sparse(&self, db: &CfObj, req: &SearchRequest) -> SparseRaw {
@@ -548,11 +622,13 @@ impl QueryEngine {
         let has_txt = !text_clean.is_empty();
         let has_pos = !req.pos_ids.is_empty();
         let has_neg = !req.neg_ids.is_empty();
+        let base_filter = self.make_filter(req, &[]);
 
         let mut raw = if has_txt && !has_pos && !has_neg {
             if let Some((lhs, rel, rhs)) = parse_spatial_query(text_clean) {
-                let (cand_a, sc_a, is_prob_a, _) = self.score_single_text(db, &lhs, req.use_qe);
-                let (cand_b, sc_b, is_prob_b, _) = self.score_single_text(db, &rhs, false);
+                let (cand_a, sc_a, is_prob_a, _, _, _) = self.score_single_text(db, &lhs, req.use_qe, &base_filter);
+                let rhs_filter = Stage1Filter { in_border: &self.in_border, ..Stage1Filter::NONE };
+                let (cand_b, sc_b, is_prob_b, _, _, _) = self.score_single_text(db, &rhs, false, &rhs_filter);
                 let th_b = if is_prob_b { 0.40 } else { 4.2 };
                 let mut b_pairs: Vec<(u32, f32)> = cand_b.iter().copied().zip(sc_b.iter().copied())
                     .filter(|&(_, s)| s >= th_b).collect();
@@ -628,17 +704,19 @@ impl QueryEngine {
                 SparseRaw {
                     ids: out_ids,
                     scores: out_sc,
+                    s1_strata: None,
                     is_prob: is_prob_a,
                     mode: format!("join: {rel_name} {}m", dist_m as i32),
                     anchors,
                     join: Some(JoinMeta { rel: rel_name, dist_m, lhs, rhs }),
                 }
             } else {
-                let (ids, scores, is_prob, mode) = self.score_single_text(db, text_clean, req.use_qe);
-                SparseRaw::simple(ids, scores, is_prob, mode)
+                let (ids, scores, is_prob, mode, _, s1_strata) = self.score_single_text(db, text_clean, req.use_qe, &base_filter);
+                SparseRaw::with_strata(ids, scores, s1_strata, is_prob, mode)
             }
         } else if !has_txt {
-            // Pure visual search (whitened centroid of positives + whitened linear separator when negatives exist)
+            // Pure visual search (whitened centroid of positives + whitened linear separator folded into Stage-1)
+            let want = Self::stage1_want(db, 2_500);
             let mut wf = [0.0f32; PCA_DIMS];
             let mut wc = [0.0f32; PCA_DIMS];
             for &pid in &req.pos_ids {
@@ -656,109 +734,196 @@ impl QueryEngine {
             }
             l2_normalize_512(&mut wf);
             l2_normalize_512(&mut wc);
-            let mut cand = db.stage1_sq4_top_k(&self.pool, false, &wf, 2_500);
-            cand.extend_from_slice(&db.stage1_sq4_top_k(&self.pool, true, &wc, 2_500));
+
+            let neg_u32: Vec<u32> = req.neg_ids.iter().filter(|&&id| id < db.n()).map(|&id| id as u32).collect();
+            let v_filter = self.make_filter(req, &neg_u32);
+            let sd_f = pca_proj_std(&wf, eig_f);
+            let sep_model = if has_neg {
+                let pos_vecs: Vec<[f32; PCA_DIMS]> = req.pos_ids.iter().filter(|&&id| id < db.n()).map(|&id| db.whitened_fg_unit(id)).collect();
+                let neg_vecs: Vec<[f32; PCA_DIMS]> = req.neg_ids.iter().filter(|&&id| id < db.n()).map(|&id| db.whitened_fg_unit(id)).collect();
+                if !pos_vecs.is_empty() && !neg_vecs.is_empty() {
+                    Some(fit_whitened_logreg(&pos_vecs, &neg_vecs, 0.015))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let (r_fg, r_ctx) = if let Some((w_sep, b_sep)) = &sep_model {
+                let fb_ids: Vec<usize> = req.pos_ids.iter().chain(&req.neg_ids).copied().collect();
+                let r_typ = typical_whitened_fg_norm(db, &fb_ids);
+                let (wf_scan, b_scan) = combine_linear_with_whitened(&wf, 1.0 / sd_f, 0.0, w_sep, 0.75, 0.75 * b_sep, r_typ, eig_f);
+                let calib = Stage1Calib::zscore(1.0, b_scan);
+                let fg = db.stage1_sq4_scan(&self.pool, false, &wf_scan, want, &v_filter, Some(&calib));
+                let ctx = db.stage1_sq4_scan(&self.pool, true, &wc, want / 2, &v_filter, None);
+                (fg, ctx)
+            } else {
+                let calib = Stage1Calib::zscore(1.0 / sd_f, 0.0);
+                let fg = db.stage1_sq4_scan(&self.pool, false, &wf, want, &v_filter, Some(&calib));
+                let ctx = db.stage1_sq4_scan(&self.pool, true, &wc, want, &v_filter, None);
+                (fg, ctx)
+            };
+
+            let mut cand = r_fg.ids;
+            cand.extend_from_slice(&r_ctx.ids);
             for &pid in &req.pos_ids {
                 if pid < db.n() { cand.push(pid as u32); }
             }
             cand.sort_unstable();
             cand.dedup();
+            // Fault candidate PCA-512 records via parallel NVMe pread before mmap city_z/whitened_fg_linear.
+            let _ = db.stage2_rerank_dual(&self.pool, &cand, &wf, 0.0, &wc, 0.0);
             let mut sc = self.city_z(db, &cand, &wf, &wc, 0.35);
-            if has_neg {
-                let pos_vecs: Vec<[f32; PCA_DIMS]> = req.pos_ids.iter().filter(|&&id| id < db.n()).map(|&id| db.whitened_fg_unit(id)).collect();
-                let neg_vecs: Vec<[f32; PCA_DIMS]> = req.neg_ids.iter().filter(|&&id| id < db.n()).map(|&id| db.whitened_fg_unit(id)).collect();
-                let (w_sep, b_sep) = fit_whitened_logreg(&pos_vecs, &neg_vecs, 0.015);
+            if let Some((w_sep, b_sep)) = sep_model {
                 let sep = db.whitened_fg_linear(&self.pool, &cand, &w_sep, b_sep);
-                let neg_set: HashSet<u32> = req.neg_ids.iter().map(|&id| id as u32).collect();
+                let neg_set: HashSet<u32> = neg_u32.iter().copied().collect();
                 for ((&id, s), &m) in cand.iter().zip(sc.iter_mut()).zip(&sep) {
                     if neg_set.contains(&id) { *s = -10.0; } else { *s += 0.75 * m; }
                 }
             }
+            let s1_strata = r_fg.strata.filter(|s| s.total() > want);
             let mode = if has_neg { "visual-refined" } else { "visual" };
-            SparseRaw::simple(cand, sc, false, mode.into())
+            SparseRaw::with_strata(cand, sc, s1_strata, false, mode.into())
         } else {
-            // Hybrid text + whitened V_fg linear classifier (+Yes / -No) refinement:
-            // shared coarse class features (e.g. "car in parking lot") cancel out in (mu_+ - mu_-),
-            // leaving only the discriminative attribute axis (e.g. red vs. black).
-            let (mut cand, mut base_sc, is_prob, _) = self.score_single_text(db, text_clean, req.use_qe);
-            if has_pos {
-                let mut extra = Vec::new();
-                for &pid in &req.pos_ids {
-                    if pid < db.n() {
-                        let pf = db.pca_vec_fg(pid);
-                        let mut wf = pf;
-                        let eig_f = db.eig_fg();
-                        for d in 0..PCA_DIMS { wf[d] /= eig_f[d] + 0.025; }
-                        l2_normalize_512(&mut wf);
-                        extra.extend_from_slice(&db.stage1_sq4_top_k(&self.pool, false, &wf, 800));
-                        extra.push(pid as u32);
-                    }
-                }
-                extra.sort_unstable();
-                extra.dedup();
-                let cand_set: HashSet<u32> = cand.iter().copied().collect();
-                let new_only: Vec<u32> = extra.into_iter().filter(|id| !cand_set.contains(id)).collect();
-                if !new_only.is_empty() {
-                    let (tv, _) = self.embed_contrastive(text_clean);
-                    let ex_sc = if is_prob {
-                        self.text_probs_on(db, &new_only, &tv, None).0
-                    } else {
-                        let (wf, _) = CfObj::project_query(&tv, db.mu_fg(), db.proj_fg());
-                        let (wc, _) = CfObj::project_query(&tv, db.mu_ctx(), db.proj_ctx());
-                        self.city_z(db, &new_only, &wf, &wc, 0.35)
-                    };
-                    cand.extend_from_slice(&new_only);
-                    base_sc.extend_from_slice(&ex_sc);
-                }
-            }
-            let pos_set: HashSet<u32> = req.pos_ids.iter().map(|&id| id as u32).collect();
-            let neg_set: HashSet<u32> = req.neg_ids.iter().map(|&id| id as u32).collect();
-            let pos_vecs: Vec<[f32; PCA_DIMS]> = req.pos_ids.iter().filter(|&&id| id < db.n()).map(|&id| db.whitened_fg_unit(id)).collect();
-            let neg_vecs: Vec<[f32; PCA_DIMS]> = req.neg_ids.iter().filter(|&&id| id < db.n()).map(|&id| db.whitened_fg_unit(id)).collect();
+            // Hybrid text + whitened V_fg linear classifier (+Yes / -No) folded directly into Stage-1:
+            //   1. Shared coarse class features cancel out in (mu_+ - mu_-), isolating the target attribute.
+            //   2. Folding (w, b) into the Stage-1 SQ4-PCA256 scan improves city-wide recall across all 3.1M
+            //      objects AND collects exact refined streaming reservoir strata in the exact same RAM pass.
+            let want = Self::stage1_want(db, 8_000);
+            let (tv, is_contrastive) = self.embed_contrastive(text_clean);
+            let is_prob = !is_contrastive;
+            let (qf_p, bf) = CfObj::project_query(&tv, db.mu_fg(), db.proj_fg());
+            let (qc_p, bc) = CfObj::project_query(&tv, db.mu_ctx(), db.proj_ctx());
+            let eig_f = db.eig_fg();
+            let ls = db.hdr.logit_scale;
+            let lb = db.hdr.logit_bias;
+            let base_scale = if is_prob { ls } else { 1.0 / pca_proj_std(&qf_p, eig_f) };
+            let base_bias = if is_prob { ls * bf + lb } else { 0.0 };
 
-            let delta_logits = match (!pos_vecs.is_empty(), !neg_vecs.is_empty()) {
+            let pos_u32: Vec<u32> = req.pos_ids.iter().filter(|&&id| id < db.n()).map(|&id| id as u32).collect();
+            let neg_u32: Vec<u32> = req.neg_ids.iter().filter(|&&id| id < db.n()).map(|&id| id as u32).collect();
+            let pos_set: HashSet<u32> = pos_u32.iter().copied().collect();
+            let neg_set: HashSet<u32> = neg_u32.iter().copied().collect();
+            let pos_vecs: Vec<[f32; PCA_DIMS]> = pos_u32.iter().map(|&id| db.whitened_fg_unit(id as usize)).collect();
+            let neg_vecs: Vec<[f32; PCA_DIMS]> = neg_u32.iter().map(|&id| db.whitened_fg_unit(id as usize)).collect();
+            let ref_filter = self.make_filter(req, &neg_u32);
+
+            let (cand, base_sc, delta_logits, s1_strata) = match (!pos_vecs.is_empty(), !neg_vecs.is_empty()) {
                 (true, true) => {
-                    // Explicit +Yes vs -No: exact L2-regularized logistic hyperplane on whitened V_fg.
+                    // Explicit +Yes vs -No: fit exact logistic hyperplane FIRST, fold into Stage-1 scan!
                     let (w, b) = fit_whitened_logreg(&pos_vecs, &neg_vecs, 0.015);
-                    db.whitened_fg_linear(&self.pool, &cand, &w, b)
+                    let fb_ids: Vec<usize> = req.pos_ids.iter().chain(&req.neg_ids).copied().collect();
+                    let r_typ = typical_whitened_fg_norm(db, &fb_ids);
+                    let w_mult = if is_prob { 1.0 } else { 0.5 };
+                    let (q_comb, b_comb) = combine_linear_with_whitened(
+                        &qf_p, base_scale, base_bias, &w, w_mult, w_mult * b, r_typ, eig_f,
+                    );
+                    let calib = if is_prob { Stage1Calib::prob(1.0, b_comb) } else { Stage1Calib::zscore(1.0, b_comb) };
+                    let r_fg = db.stage1_sq4_scan(&self.pool, false, &q_comb, want, &ref_filter, Some(&calib));
+                    let r_ctx = db.stage1_sq4_scan(&self.pool, true, &qc_p, want / 2, &ref_filter, None);
+                    let mut cand = r_fg.ids;
+                    cand.extend_from_slice(&r_ctx.ids);
+                    cand.extend_from_slice(&pos_u32);
+                    cand.sort_unstable();
+                    cand.dedup();
+                    let (cf, cc) = db.stage2_rerank_dual(&self.pool, &cand, &qf_p, bf, &qc_p, bc);
+                    let base_sc = if is_prob {
+                        self.finalize_text_stage2(db, &cand, &cf, &cc, req.use_qe).0
+                    } else {
+                        self.city_z(db, &cand, &qf_p, &qc_p, 0.35)
+                    };
+                    let delta = db.whitened_fg_linear(&self.pool, &cand, &w, b);
+                    (cand, base_sc, delta, r_fg.strata.filter(|s| s.total() > want))
+                }
+                (true, false) => {
+                    // +Yes only: fold whitened positive centroid boost directly into Stage-1 (replaces N_pos scans with 1!).
+                    let mut w = [0.0f32; PCA_DIMS];
+                    for pv in &pos_vecs {
+                        for d in 0..PCA_DIMS { w[d] += pv[d]; }
+                    }
+                    l2_normalize_512(&mut w);
+                    let r_typ = typical_whitened_fg_norm(db, &req.pos_ids);
+                    let w_mult = if is_prob { 3.5 } else { 1.75 };
+                    let (q_comb, b_comb) = combine_linear_with_whitened(
+                        &qf_p, base_scale, base_bias, &w, w_mult, 0.0, r_typ, eig_f,
+                    );
+                    let calib = if is_prob { Stage1Calib::prob(1.0, b_comb) } else { Stage1Calib::zscore(1.0, b_comb) };
+                    let r_fg = db.stage1_sq4_scan(&self.pool, false, &q_comb, want, &ref_filter, Some(&calib));
+                    let r_ctx = db.stage1_sq4_scan(&self.pool, true, &qc_p, want, &ref_filter, None);
+                    let mut cand = r_fg.ids;
+                    cand.extend_from_slice(&r_ctx.ids);
+                    cand.extend_from_slice(&pos_u32);
+                    cand.sort_unstable();
+                    cand.dedup();
+                    let (cf, cc) = db.stage2_rerank_dual(&self.pool, &cand, &qf_p, bf, &qc_p, bc);
+                    let base_sc = if is_prob {
+                        self.finalize_text_stage2(db, &cand, &cf, &cc, req.use_qe).0
+                    } else {
+                        self.city_z(db, &cand, &qf_p, &qc_p, 0.35)
+                    };
+                    let delta = db.whitened_fg_linear(&self.pool, &cand, &w, 0.0)
+                        .into_iter()
+                        .map(|sim| 7.0 * (sim - 0.35).max(0.0))
+                        .collect();
+                    (cand, base_sc, delta, r_fg.strata.filter(|s| s.total() > want))
                 }
                 (false, true) => {
-                    // -No only: contrast the query's top visual matches against the rejected negatives
-                    // so shared coarse class features cancel out, and clamp <= 0 (strictly subtractive).
+                    // -No only: derive auto-positives from initial text matches, fit logistic hyperplane,
+                    // then run ONE refined Stage-1 scan to pull replacements & update uncapped strata.
+                    let (mut cand, mut base_sc, _, _, w_ctx, init_s1) =
+                        self.score_single_text(db, text_clean, req.use_qe, &ref_filter);
                     let mut ord: Vec<usize> = (0..cand.len()).collect();
                     ord.sort_by(|&a, &b| base_sc[b].total_cmp(&base_sc[a]));
                     let mut auto_pos = Vec::new();
+                    let mut auto_pos_ids = Vec::new();
                     for idx in ord {
                         if auto_pos.len() >= 16 { break; }
                         let id = cand[idx];
                         if neg_set.contains(&id) { continue; }
                         let v = db.whitened_fg_unit(id as usize);
                         let near_neg = neg_vecs.iter().any(|nv| dot_512(&v, nv) > 0.88);
-                        if !near_neg { auto_pos.push(v); }
+                        if !near_neg {
+                            auto_pos.push(v);
+                            auto_pos_ids.push(id as usize);
+                        }
                     }
                     if auto_pos.is_empty() {
-                        vec![0.0; cand.len()]
+                        let zeros = vec![0.0; cand.len()];
+                        (cand, base_sc, zeros, init_s1)
                     } else {
                         let (w, b) = fit_whitened_logreg(&auto_pos, &neg_vecs, 0.04);
-                        db.whitened_fg_linear(&self.pool, &cand, &w, b)
+                        // Anchor Stage-1 bias at the mean of auto_pos so `-No`-only stays strictly subtractive
+                        // (matches Stage-2's `d.min(0.0)` and never inflates non-negative cars into S1).
+                        let m_pos = auto_pos.iter().map(|v| dot_512(&w, v) + b).sum::<f32>() / auto_pos.len() as f32;
+                        let fb_ids: Vec<usize> = auto_pos_ids.iter().chain(&req.neg_ids).copied().collect();
+                        let r_typ = typical_whitened_fg_norm(db, &fb_ids);
+                        let w_mult = if is_prob { 0.75 } else { 0.375 };
+                        let (q_comb, b_comb) = combine_linear_with_whitened(
+                            &qf_p, base_scale, base_bias, &w, w_mult, w_mult * (b - m_pos.max(0.0)), r_typ, eig_f,
+                        );
+                        let calib = if is_prob { Stage1Calib::prob(1.0, b_comb) } else { Stage1Calib::zscore(1.0, b_comb) };
+                        let r_fg = db.stage1_sq4_scan(&self.pool, false, &q_comb, want, &ref_filter, Some(&calib));
+                        let cand_set: HashSet<u32> = cand.iter().copied().collect();
+                        let new_only: Vec<u32> = r_fg.ids.into_iter().filter(|id| !cand_set.contains(id)).collect();
+                        if !new_only.is_empty() {
+                            let ex_sc = if is_prob {
+                                self.text_probs_on(db, &new_only, &tv, Some(w_ctx)).0
+                            } else {
+                                let _ = db.stage2_rerank_dual(&self.pool, &new_only, &qf_p, bf, &qc_p, bc);
+                                self.city_z(db, &new_only, &qf_p, &qc_p, 0.35)
+                            };
+                            cand.extend_from_slice(&new_only);
+                            base_sc.extend_from_slice(&ex_sc);
+                        }
+                        let delta = db.whitened_fg_linear(&self.pool, &cand, &w, b)
                             .into_iter()
                             .map(|d| d.min(0.0))
-                            .collect()
+                            .collect();
+                        (cand, base_sc, delta, r_fg.strata.filter(|s| s.total() > want))
                     }
                 }
-                (true, false) => {
-                    // +Yes only: whitened positive centroid relative to city mean (origin in centered PCA).
-                    let mut w = [0.0f32; PCA_DIMS];
-                    for pv in &pos_vecs {
-                        for d in 0..PCA_DIMS { w[d] += pv[d]; }
-                    }
-                    l2_normalize_512(&mut w);
-                    db.whitened_fg_linear(&self.pool, &cand, &w, 0.0)
-                        .into_iter()
-                        .map(|sim| 7.0 * (sim - 0.35).max(0.0))
-                        .collect()
-                }
-                (false, false) => vec![0.0; cand.len()],
+                (false, false) => (Vec::new(), Vec::new(), Vec::new(), None),
             };
 
             let mut sc = Vec::with_capacity(cand.len());
@@ -780,7 +945,7 @@ impl QueryEngine {
                     sc.push(base_sc[k] + 0.5 * d);
                 }
             }
-            SparseRaw::simple(cand, sc, is_prob, format!("refined ({}+/{}−)", req.pos_ids.len(), req.neg_ids.len()))
+            SparseRaw::with_strata(cand, sc, s1_strata, is_prob, format!("refined ({}+/{}−)", req.pos_ids.len(), req.neg_ids.len()))
         };
 
         if req.min_area > 0.0 || req.max_area < 1e8 {
@@ -803,6 +968,7 @@ impl QueryEngine {
         if raw.ids.is_empty() {
             return QuerySession {
                 sid, label, ids: Vec::new(), scores: Vec::new(),
+                s1_strata: raw.s1_strata,
                 is_prob: raw.is_prob, mode: raw.mode,
                 suggested_th: if raw.is_prob { 0.50 } else { 4.5 },
                 anchors: raw.anchors, join: raw.join,
@@ -827,7 +993,7 @@ impl QueryEngine {
             ((top * 0.68).clamp(3.8, 4.8) * 100.0).round() * 0.01
         };
         QuerySession {
-            sid, label, ids, scores, is_prob: raw.is_prob, mode: raw.mode,
+            sid, label, ids, scores, s1_strata: raw.s1_strata, is_prob: raw.is_prob, mode: raw.mode,
             suggested_th, anchors, join: raw.join,
         }
     }
@@ -837,7 +1003,13 @@ impl QueryEngine {
         let candidates: Vec<MatchItem> = (0..top_k)
             .map(|k| pack_item(&self.db, sess.ids[k] as usize, sess.scores[k], if sess.is_prob { Some(sess.scores[k]) } else { None }))
             .collect();
-        let total_matches = sess.scores.iter().take_while(|&&s| s >= sess.suggested_th).count();
+        let s2_matches = sess.scores.iter().take_while(|&&s| s >= sess.suggested_th).count();
+        let total_matches = if sess.is_prob {
+            let s1_ge50 = sess.s1_strata.as_ref().map_or(0, |s| s.counts[0] + s.counts[1]);
+            s2_matches.max(s1_ge50)
+        } else {
+            s2_matches
+        };
         let h_cut = if sess.is_prob { 0.30 } else { sess.suggested_th * 0.85 };
         let meta = self.db.meta();
         let affine = Tm35Affine::from_bounds_tm35(self.db.hdr.bounds_tm35);
@@ -867,9 +1039,18 @@ impl QueryEngine {
     }
 }
 
+struct TwoStageResult {
+    cand: Vec<u32>,
+    sf: Vec<f32>,
+    sc: Vec<f32>,
+    fg_s1: Option<Stage1Strata>,
+    ctx_s1: Option<Stage1Strata>,
+}
+
 struct SparseRaw {
     ids: Vec<u32>,
     scores: Vec<f32>,
+    s1_strata: Option<Stage1Strata>,
     is_prob: bool,
     mode: String,
     anchors: Vec<MatchItem>,
@@ -878,7 +1059,11 @@ struct SparseRaw {
 
 impl SparseRaw {
     fn simple(ids: Vec<u32>, scores: Vec<f32>, is_prob: bool, mode: String) -> Self {
-        Self { ids, scores, is_prob, mode, anchors: Vec::new(), join: None }
+        Self { ids, scores, s1_strata: None, is_prob, mode, anchors: Vec::new(), join: None }
+    }
+
+    fn with_strata(ids: Vec<u32>, scores: Vec<f32>, s1_strata: Option<Stage1Strata>, is_prob: bool, mode: String) -> Self {
+        Self { ids, scores, s1_strata, is_prob, mode, anchors: Vec::new(), join: None }
     }
 }
 
@@ -1119,6 +1304,67 @@ fn dot_512(a: &[f32; PCA_DIMS], b: &[f32; PCA_DIMS]) -> f32 {
     s
 }
 
+/// Population standard deviation of `dot(w, v_pca)` using diagonal PCA eigenvalues.
+fn pca_proj_std(w: &[f32; PCA_DIMS], eig: &[f32]) -> f32 {
+    (w.iter()
+        .zip(eig)
+        .map(|(&wi, &ei)| (wi as f64) * (wi as f64) * (ei as f64))
+        .sum::<f64>()
+        + 1e-8)
+        .sqrt() as f32
+}
+
+/// Typical L2 norm `||W v_fg||_2` on feedback objects (clamped around global isotropic expectation)
+/// so whitened unit-vector classifiers `(w, b)` map cleanly into linear `v_fg` Stage-1 dot products.
+fn typical_whitened_fg_norm(db: &CfObj, sample_ids: &[usize]) -> f32 {
+    let eig = db.eig_fg();
+    let r_global = eig
+        .iter()
+        .map(|&e| (e as f64) / ((e as f64) + 0.025))
+        .sum::<f64>()
+        .sqrt() as f32;
+    let mut sum = 0.0f32;
+    let mut cnt = 0usize;
+    for &id in sample_ids {
+        if id < db.n() {
+            let v = db.pca_vec_fg(id);
+            let n2: f32 = v
+                .iter()
+                .zip(eig)
+                .map(|(&vi, &ei)| vi * vi / (ei + 0.025))
+                .sum();
+            sum += n2.sqrt();
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        r_global.max(1e-3)
+    } else {
+        (sum / cnt as f32).clamp(0.5 * r_global, 2.0 * r_global).max(1e-3)
+    }
+}
+
+/// Fold a whitened unit-vector linear classifier `(w, b)` directly into a base PCA-512 linear query
+/// so Stage-1 SIMD scan ranks all 3.1M objects by `base_scale * dot(q_base, v) + base_bias + w_mult * dot(w, W v / r_typ) + b_extra`.
+#[allow(clippy::too_many_arguments)]
+fn combine_linear_with_whitened(
+    q_base: &[f32; PCA_DIMS],
+    base_scale: f32,
+    base_bias: f32,
+    w_white: &[f32; PCA_DIMS],
+    w_mult: f32,
+    b_extra: f32,
+    r_typ: f32,
+    eig_fg: &[f32],
+) -> ([f32; PCA_DIMS], f32) {
+    let mut out = [0.0f32; PCA_DIMS];
+    let inv_r = w_mult / r_typ.max(1e-6);
+    for d in 0..PCA_DIMS {
+        out[d] = base_scale * q_base[d] + (w_white[d] * inv_r) / (eig_fg[d] + 0.025).sqrt();
+    }
+    (out, base_bias + b_extra)
+}
+
 /// Balanced L2-regularized logistic regression in whitened `PCA-512` foreground space.
 ///
 /// Solved via Nesterov accelerated gradient descent (Lipschitz bound `L = reg + 1.0`,
@@ -1240,5 +1486,39 @@ mod tests {
             Some(("boat or sailboat".to_string(), SpatialRel::Near(25.0), "wooden pier".to_string()))
         );
         assert_eq!(parse_spatial_query("backyard trampoline"), None);
+    }
+
+    #[test]
+    fn combine_linear_with_whitened_matches_exact_text_plus_classifier_logit() {
+        let mut eig = [0.05f32; PCA_DIMS];
+        eig[0] = 0.25;
+        eig[1] = 0.08;
+        let mut q_text = [0.0f32; PCA_DIMS];
+        q_text[0] = 0.4;
+        q_text[1] = -0.2;
+        let mut w = [0.0f32; PCA_DIMS];
+        w[0] = 0.1;
+        w[1] = 1.8;
+        let mut v = [0.0f32; PCA_DIMS];
+        v[0] = 0.5;
+        v[1] = 0.3;
+        v[2] = -0.1;
+
+        let mut u = [0.0f32; PCA_DIMS];
+        let mut norm2 = 0.0f32;
+        for d in 0..PCA_DIMS {
+            u[d] = v[d] / (eig[d] + 0.025).sqrt();
+            norm2 += u[d] * u[d];
+        }
+        let r_exact = norm2.sqrt();
+        for x in &mut u { *x /= r_exact; }
+
+        let (ls, bf, lb, b_clf) = (110.0f32, 0.08f32, -12.0f32, -0.45f32);
+        let expected = ls * (dot_512(&q_text, &v) + bf) + lb + (dot_512(&w, &u) + b_clf);
+        let (q_comb, b_comb) = combine_linear_with_whitened(
+            &q_text, ls, ls * bf + lb, &w, 1.0, b_clf, r_exact, &eig,
+        );
+        let got = dot_512(&q_comb, &v) + b_comb;
+        assert!((got - expected).abs() < 1e-4, "expected {expected}, got {got}");
     }
 }

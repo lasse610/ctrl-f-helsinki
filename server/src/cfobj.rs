@@ -9,6 +9,7 @@
 //!
 //! Layout specification: `specs/FORMATS.md` Section 1.
 
+use crate::count::XorShift64;
 use crate::geo::{hilbert_xy2d, point_in_poly_u8};
 use crate::mmap::{Mmap, advise_file_random};
 use crate::pool::ThreadPool;
@@ -25,6 +26,100 @@ pub const PCA_DIMS: usize = 512;
 pub const SQ4_DIMS: usize = 256;
 pub const GRID_N: usize = 256;
 pub const POLY_PTS: usize = 16;
+pub const NUM_STRATA: usize = 4;
+pub const RESERVOIR_CAP: usize = 256;
+
+/// Exact population counts + provably uniform without-replacement reservoir samples
+/// collected in a single pass during Stage-1 SIMD scan (zero extra RAM/NVMe reads).
+#[derive(Clone, Debug)]
+pub struct Stage1Strata {
+    pub counts: [usize; NUM_STRATA],
+    pub samples: [Vec<(u32, f32)>; NUM_STRATA],
+}
+
+impl Stage1Strata {
+    pub fn empty() -> Self {
+        Self {
+            counts: [0; NUM_STRATA],
+            samples: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.counts.iter().sum()
+    }
+}
+
+/// Optional eligibility filter evaluated only on the cold path (<1% of objects) during Stage-1.
+#[derive(Clone, Copy)]
+pub struct Stage1Filter<'a> {
+    pub in_border: &'a [bool],
+    pub min_area: f32,
+    pub max_area: f32,
+    pub exclude: &'a [u32],
+}
+
+impl<'a> Stage1Filter<'a> {
+    pub const NONE: Self = Self {
+        in_border: &[],
+        min_area: 0.0,
+        max_area: f32::INFINITY,
+        exclude: &[],
+    };
+
+    #[inline(always)]
+    fn allows(&self, id: u32, meta: &[ObjMeta]) -> bool {
+        let idx = id as usize;
+        if !self.in_border.is_empty() && !self.in_border[idx] {
+            return false;
+        }
+        if self.min_area > 0.0 || self.max_area < 1e8 {
+            let a = meta[idx].area_m2;
+            if a < self.min_area || a > self.max_area {
+                return false;
+            }
+        }
+        if !self.exclude.is_empty() && self.exclude.contains(&id) {
+            return false;
+        }
+        true
+    }
+}
+
+/// Affine calibration mapping Stage-1 approximate dot product `dot(v_256, q_256)` into score space:
+/// `score = sigmoid(dot_scale * dot + dot_bias)` if `apply_sigmoid`, else `dot_scale * dot + dot_bias`.
+#[derive(Clone, Copy, Debug)]
+pub struct Stage1Calib {
+    pub cuts: [f32; NUM_STRATA],
+    pub dot_scale: f32,
+    pub dot_bias: f32,
+    pub apply_sigmoid: bool,
+}
+
+impl Stage1Calib {
+    pub fn prob(dot_scale: f32, dot_bias: f32) -> Self {
+        Self {
+            cuts: [0.80, 0.50, 0.25, 0.12],
+            dot_scale,
+            dot_bias,
+            apply_sigmoid: true,
+        }
+    }
+
+    pub fn zscore(dot_scale: f32, dot_bias: f32) -> Self {
+        Self {
+            cuts: [5.5, 4.5, 3.8, 3.2],
+            dot_scale,
+            dot_bias,
+            apply_sigmoid: false,
+        }
+    }
+}
+
+pub struct Stage1ScanResult {
+    pub ids: Vec<u32>,
+    pub strata: Option<Stage1Strata>,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -215,36 +310,101 @@ impl CfObj {
         (out, bias)
     }
 
-    /// Stage 1: Parallel 4-bit `PCA-256` NEON/AVX2 scan with zero-write L1-resident min-heap
-    /// (99%+ of objects fail `dot * scale <= thresh` in 1 cycle with zero RAM writes, eliminating
-    /// 24 MB/query of throwaway allocations while staying 100% exact even on spatially clustered queries).
+    /// Stage 1: Parallel 4-bit `PCA-256` NEON/AVX2/AVX-512 scan with zero-write L1-resident min-heap.
     pub fn stage1_sq4_top_k(&self, pool: &ThreadPool, use_ctx: bool, q_pca: &[f32; PCA_DIMS], want: usize) -> Vec<u32> {
+        self.stage1_sq4_scan(pool, use_ctx, q_pca, want, &Stage1Filter::NONE, None).ids
+    }
+
+    /// Fused Stage-1 SIMD scan: returns exact filtered top-`want` candidates AND (optionally)
+    /// exact population counts + provably uniform 256-ID reservoir samples per stratum across all
+    /// `N` objects in RAM, in a single pass with zero extra NVMe/RAM reads.
+    pub fn stage1_sq4_scan(
+        &self,
+        pool: &ThreadPool,
+        use_ctx: bool,
+        q_pca: &[f32; PCA_DIMS],
+        want: usize,
+        filter: &Stage1Filter<'_>,
+        calib: Option<&Stage1Calib>,
+    ) -> Stage1ScanResult {
         let codes = if use_ctx { self.ctx_sq4() } else { self.fg_sq4() };
         let scales = if use_ctx { self.ctx_s_hot() } else { self.fg_s_hot() };
+        let meta = self.meta();
         let n = codes.len();
         if n == 0 || want == 0 {
-            return Vec::new();
+            return Stage1ScanResult {
+                ids: Vec::new(),
+                strata: calib.map(|_| Stage1Strata::empty()),
+            };
         }
         let want = want.min(n);
         let q_max = q_pca[..SQ4_DIMS].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let inv_q = 127.0 / (q_max + 1e-12);
+        if q_max < 1e-12 {
+            return Stage1ScanResult {
+                ids: Vec::new(),
+                strata: calib.map(|_| Stage1Strata::empty()),
+            };
+        }
+        let q_scale = q_max / 127.0;
+        let inv_q = 1.0 / q_scale;
         let mut q_i8 = [0i8; SQ4_DIMS];
         for (dst, &val) in q_i8.iter_mut().zip(&q_pca[..SQ4_DIMS]) {
             *dst = (val * inv_q).round().clamp(-127.0, 127.0) as i8;
         }
         let sq4q = Sq4Query::new(&q_i8);
+        let strata_spec = calib.and_then(|c| {
+            let score_a = c.dot_scale * q_scale;
+            if score_a <= 1e-12 { return None; }
+            let score_b = c.dot_bias;
+            let mut raw_cuts = [0.0f32; NUM_STRATA];
+            for (dst, &cut) in raw_cuts.iter_mut().zip(&c.cuts) {
+                let target = if c.apply_sigmoid {
+                    let p = cut.clamp(1e-6, 1.0 - 1e-6);
+                    (p / (1.0 - p)).ln()
+                } else {
+                    cut
+                };
+                *dst = (target - score_b) / score_a;
+            }
+            Some(StrataSpec {
+                raw_cuts,
+                score_a,
+                score_b,
+                apply_sigmoid: c.apply_sigmoid,
+            })
+        });
 
         let nt = pool.num_threads();
         let chunk = n.div_ceil(nt);
+        let clock_seed = XorShift64::from_clock().next_u64();
         let local_top: Mutex<Vec<MinItem>> = Mutex::new(Vec::with_capacity(want * nt));
+        let local_strata: Mutex<Vec<Stage1Strata>> = Mutex::new(Vec::with_capacity(nt));
+
         pool.run_workers(|tid, _nt| {
             let start = tid * chunk;
             let end = (start + chunk).min(n);
             if start >= end { return; }
             let take = want.min(end - start);
             let mut heap: std::collections::BinaryHeap<MinItem> = std::collections::BinaryHeap::with_capacity(take + 1);
-            scan_sq4_chunk(&codes[start..end], &scales[start..end], start as u32, &sq4q, take, &mut heap);
+            let mut t_strata = strata_spec.as_ref().map(|spec| {
+                let seed = clock_seed ^ ((tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                ThreadStrata::new(*spec, filter, meta, seed)
+            });
+            scan_sq4_chunk(
+                &codes[start..end],
+                &scales[start..end],
+                meta,
+                filter,
+                start as u32,
+                &sq4q,
+                take,
+                &mut heap,
+                t_strata.as_mut(),
+            );
             local_top.lock().unwrap().extend(heap);
+            if let Some(st) = t_strata {
+                local_strata.lock().unwrap().push(Stage1Strata { counts: st.counts, samples: st.samples });
+            }
         });
 
         let mut merged = local_top.into_inner().unwrap();
@@ -252,7 +412,14 @@ impl CfObj {
             merged.select_nth_unstable_by(want - 1, |a, b| b.0.total_cmp(&a.0));
             merged.truncate(want);
         }
-        merged.into_iter().map(|m| m.1).collect()
+        let ids = merged.into_iter().map(|m| m.1).collect();
+        let strata = if strata_spec.is_some() {
+            let mut rng = XorShift64::from_seed(clock_seed ^ 0xD1B5_4A32_D192_ED03);
+            Some(merge_thread_strata(local_strata.into_inner().unwrap(), &mut rng))
+        } else {
+            calib.map(|_| Stage1Strata::empty())
+        };
+        Stage1ScanResult { ids, strata }
     }
 
     /// Stage 2 dual-view rerank (`fg` + `ctx` in ONE pass!).
@@ -547,31 +714,151 @@ impl Sq4Query {
     }
 }
 
-#[inline(always)]
-fn push_top_k(heap: &mut std::collections::BinaryHeap<MinItem>, thresh: &mut f32, take: usize, sc: f32, id: u32) {
-    if sc > *thresh {
-        if heap.len() < take {
-            heap.push(MinItem(sc, id));
-            if heap.len() == take {
-                *thresh = heap.peek().unwrap().0;
-            }
+#[derive(Clone, Copy)]
+struct StrataSpec {
+    raw_cuts: [f32; NUM_STRATA],
+    score_a: f32,
+    score_b: f32,
+    apply_sigmoid: bool,
+}
+
+struct ThreadStrata<'a> {
+    spec: StrataSpec,
+    filter: &'a Stage1Filter<'a>,
+    meta: &'a [ObjMeta],
+    counts: [usize; NUM_STRATA],
+    samples: [Vec<(u32, f32)>; NUM_STRATA],
+    rng: XorShift64,
+}
+
+impl<'a> ThreadStrata<'a> {
+    fn new(spec: StrataSpec, filter: &'a Stage1Filter<'a>, meta: &'a [ObjMeta], seed: u64) -> Self {
+        Self {
+            spec,
+            filter,
+            meta,
+            counts: [0; NUM_STRATA],
+            samples: std::array::from_fn(|_| Vec::new()),
+            rng: XorShift64::from_seed(seed),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn observe(&mut self, id: u32, raw_sc: f32) {
+        if !self.filter.allows(id, self.meta) {
+            return;
+        }
+        let cuts = &self.spec.raw_cuts;
+        let h = if raw_sc >= cuts[0] {
+            0
+        } else if raw_sc >= cuts[1] {
+            1
+        } else if raw_sc >= cuts[2] {
+            2
         } else {
-            heap.pop();
-            heap.push(MinItem(sc, id));
+            3
+        };
+        self.counts[h] += 1;
+        let n_seen = self.counts[h];
+        let slot = if self.samples[h].len() < RESERVOIR_CAP {
+            Some(self.samples[h].len())
+        } else {
+            let j = (self.rng.next_u64() as usize) % n_seen;
+            if j < RESERVOIR_CAP { Some(j) } else { None }
+        };
+        if let Some(pos) = slot {
+            let lin = self.spec.score_a * raw_sc + self.spec.score_b;
+            let cal = if self.spec.apply_sigmoid {
+                1.0 / (1.0 + (-lin.clamp(-20.0, 20.0)).exp())
+            } else {
+                lin
+            };
+            if pos == self.samples[h].len() {
+                self.samples[h].push((id, cal));
+            } else {
+                self.samples[h][pos] = (id, cal);
+            }
+        }
+    }
+}
+
+/// Exact hypergeometric merge of per-thread without-replacement reservoirs into a single
+/// provably uniform without-replacement sample of size `min(sum(counts), RESERVOIR_CAP)`.
+fn merge_thread_strata(mut parts: Vec<Stage1Strata>, rng: &mut XorShift64) -> Stage1Strata {
+    let mut counts = [0usize; NUM_STRATA];
+    let mut samples: [Vec<(u32, f32)>; NUM_STRATA] = std::array::from_fn(|_| Vec::new());
+    for h in 0..NUM_STRATA {
+        let total: usize = parts.iter().map(|p| p.counts[h]).sum();
+        counts[h] = total;
+        if total == 0 { continue; }
+        let want = total.min(RESERVOIR_CAP);
+        let mut rem: Vec<usize> = parts.iter().map(|p| p.counts[h]).collect();
+        let mut cur = vec![0usize; parts.len()];
+        for p in &mut parts {
+            rng.shuffle(&mut p.samples[h]);
+        }
+        let mut rem_sum = total;
+        let mut out = Vec::with_capacity(want);
+        for _ in 0..want {
+            let mut pick = (rng.next_u64() as usize) % rem_sum;
+            let mut chosen_t = 0;
+            for (t, &r) in rem.iter().enumerate() {
+                if pick < r {
+                    chosen_t = t;
+                    break;
+                }
+                pick -= r;
+            }
+            out.push(parts[chosen_t].samples[h][cur[chosen_t]]);
+            cur[chosen_t] += 1;
+            rem[chosen_t] -= 1;
+            rem_sum -= 1;
+        }
+        samples[h] = out;
+    }
+    Stage1Strata { counts, samples }
+}
+
+#[cold]
+#[inline(never)]
+fn push_top_k_cold(
+    heap: &mut std::collections::BinaryHeap<MinItem>,
+    thresh: &mut f32,
+    take: usize,
+    sc: f32,
+    id: u32,
+    filter: &Stage1Filter<'_>,
+    meta: &[ObjMeta],
+) {
+    if !filter.allows(id, meta) {
+        return;
+    }
+    if heap.len() < take {
+        heap.push(MinItem(sc, id));
+        if heap.len() == take {
             *thresh = heap.peek().unwrap().0;
         }
+    } else {
+        heap.pop();
+        heap.push(MinItem(sc, id));
+        *thresh = heap.peek().unwrap().0;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn scan_sq4_chunk_avx512bw(
     codes: &[[u8; SQ4_DIMS / 2]],
     scales: &[f32],
+    meta: &[ObjMeta],
+    filter: &Stage1Filter<'_>,
     base_id: u32,
     q: &Sq4Query,
     take: usize,
     heap: &mut std::collections::BinaryHeap<MinItem>,
+    mut strata: Option<&mut ThreadStrata<'_>>,
 ) {
     use std::arch::x86_64::*;
     let mask_lo = _mm512_set1_epi8(0x0F);
@@ -581,6 +868,7 @@ unsafe fn scan_sq4_chunk_avx512bw(
     let qhi0 = unsafe { _mm512_loadu_si512(q.q_hi.as_ptr() as *const __m512i) };
     let qhi1 = unsafe { _mm512_loadu_si512(q.q_hi.as_ptr().add(64) as *const __m512i) };
     let bias = q.bias7;
+    let cut_lo = strata.as_ref().map_or(f32::INFINITY, |s| s.spec.raw_cuts[NUM_STRATA - 1]);
     let mut thresh = f32::NEG_INFINITY;
     for (idx, (packed, &scale)) in codes.iter().zip(scales).enumerate() {
         let dot = unsafe {
@@ -596,19 +884,31 @@ unsafe fn scan_sq4_chunk_avx512bw(
             _mm512_reduce_add_epi32(acc32) - bias
         };
         let sc = (dot as f32) * scale;
-        push_top_k(heap, &mut thresh, take, sc, base_id + idx as u32);
+        let id = base_id + idx as u32;
+        if sc > thresh {
+            push_top_k_cold(heap, &mut thresh, take, sc, id, filter, meta);
+        }
+        if sc >= cut_lo {
+            if let Some(st) = strata.as_deref_mut() {
+                st.observe(id, sc);
+            }
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn scan_sq4_chunk_avx2(
     codes: &[[u8; SQ4_DIMS / 2]],
     scales: &[f32],
+    meta: &[ObjMeta],
+    filter: &Stage1Filter<'_>,
     base_id: u32,
     q: &Sq4Query,
     take: usize,
     heap: &mut std::collections::BinaryHeap<MinItem>,
+    mut strata: Option<&mut ThreadStrata<'_>>,
 ) {
     use std::arch::x86_64::*;
     let mask_lo = _mm256_set1_epi8(0x0F);
@@ -616,6 +916,7 @@ unsafe fn scan_sq4_chunk_avx2(
     let qlp = q.q_lo.as_ptr();
     let qhp = q.q_hi.as_ptr();
     let bias = q.bias7;
+    let cut_lo = strata.as_ref().map_or(f32::INFINITY, |s| s.spec.raw_cuts[NUM_STRATA - 1]);
     let mut thresh = f32::NEG_INFINITY;
     for (idx, (packed, &scale)) in codes.iter().zip(scales).enumerate() {
         let dot = unsafe {
@@ -638,33 +939,54 @@ unsafe fn scan_sq4_chunk_avx2(
             _mm_cvtsi128_si32(fin) - bias
         };
         let sc = (dot as f32) * scale;
-        push_top_k(heap, &mut thresh, take, sc, base_id + idx as u32);
+        let id = base_id + idx as u32;
+        if sc > thresh {
+            push_top_k_cold(heap, &mut thresh, take, sc, id, filter, meta);
+        }
+        if sc >= cut_lo {
+            if let Some(st) = strata.as_deref_mut() {
+                st.observe(id, sc);
+            }
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_sq4_chunk(
     codes: &[[u8; SQ4_DIMS / 2]],
     scales: &[f32],
+    meta: &[ObjMeta],
+    filter: &Stage1Filter<'_>,
     base_id: u32,
     q: &Sq4Query,
     take: usize,
     heap: &mut std::collections::BinaryHeap<MinItem>,
+    mut strata: Option<&mut ThreadStrata<'_>>,
 ) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
-            unsafe { scan_sq4_chunk_avx512bw(codes, scales, base_id, q, take, heap); }
+            unsafe { scan_sq4_chunk_avx512bw(codes, scales, meta, filter, base_id, q, take, heap, strata); }
             return;
         }
         if std::arch::is_x86_feature_detected!("avx2") {
-            unsafe { scan_sq4_chunk_avx2(codes, scales, base_id, q, take, heap); }
+            unsafe { scan_sq4_chunk_avx2(codes, scales, meta, filter, base_id, q, take, heap, strata); }
             return;
         }
     }
+    let cut_lo = strata.as_ref().map_or(f32::INFINITY, |s| s.spec.raw_cuts[NUM_STRATA - 1]);
     let mut thresh = f32::NEG_INFINITY;
     for (idx, (packed, &scale)) in codes.iter().zip(scales).enumerate() {
         let sc = (dot_sq4_256(packed, &q.q_i8) as f32) * scale;
-        push_top_k(heap, &mut thresh, take, sc, base_id + idx as u32);
+        let id = base_id + idx as u32;
+        if sc > thresh {
+            push_top_k_cold(heap, &mut thresh, take, sc, id, filter, meta);
+        }
+        if sc >= cut_lo {
+            if let Some(st) = strata.as_deref_mut() {
+                st.observe(id, sc);
+            }
+        }
     }
 }
 
@@ -917,5 +1239,100 @@ mod tests {
             *y = (((s >> 33) % 255) as i32 - 127) as i8;
         }
         assert_eq!(dot_i8_512(&a, &b), dot_i8_512_scalar(&a, &b));
+    }
+
+    #[test]
+    fn merge_thread_strata_exact_counts_and_uniform_without_replacement() {
+        let chunk_sizes = [15usize, 0, 1200, 385]; // total = 1600
+        let total: usize = chunk_sizes.iter().sum();
+        let mut chunk_hits = [0usize; 4];
+        let trials = 400;
+        let mut rng = XorShift64::from_seed(42);
+
+        for t in 0..trials {
+            let mut base = 0u32;
+            let mut parts = Vec::new();
+            for (ci, &sz) in chunk_sizes.iter().enumerate() {
+                let mut ts = ThreadStrata::new(
+                    StrataSpec {
+                        raw_cuts: [3.0, 2.0, 1.0, 0.0],
+                        score_a: 1.0,
+                        score_b: 0.0,
+                        apply_sigmoid: false,
+                    },
+                    &Stage1Filter::NONE,
+                    &[],
+                    (t as u64 + 1) * 1009 + ci as u64,
+                );
+                for k in 0..sz {
+                    ts.observe(base + k as u32, 3.5);
+                }
+                base += sz as u32;
+                parts.push(Stage1Strata { counts: ts.counts, samples: ts.samples });
+            }
+            let merged = merge_thread_strata(parts, &mut rng);
+            assert_eq!(merged.counts[0], total);
+            assert_eq!(merged.samples[0].len(), RESERVOIR_CAP);
+
+            let mut uniq = std::collections::HashSet::new();
+            for &(id, _) in &merged.samples[0] {
+                assert!(uniq.insert(id), "duplicate ID {id} in without-replacement sample");
+                if id < 15 { chunk_hits[0] += 1; }
+                else if id < 15 + 1200 { chunk_hits[2] += 1; }
+                else { chunk_hits[3] += 1; }
+            }
+        }
+        assert_eq!(chunk_hits[1], 0);
+        let draws = (trials * RESERVOIR_CAP) as f64;
+        for ci in [0usize, 2, 3] {
+            let expected = (chunk_sizes[ci] as f64) / (total as f64);
+            let observed = (chunk_hits[ci] as f64) / draws;
+            assert!(
+                (observed - expected).abs() < 0.008,
+                "chunk {ci}: expected {expected:.4}, got {observed:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn thread_strata_respects_filter_and_band_cuts() {
+        let meta: Vec<ObjMeta> = (0..6)
+            .map(|i| ObjMeta {
+                bbox_tm35: [0.0, 0.0, 4.0, 4.0],
+                area_m2: (i as f32 + 1.0) * 10.0, // 10, 20, 30, 40, 50, 60
+                rarity_x100: 100,
+                sam_iou_u8: 220,
+                flags: 0,
+            })
+            .collect();
+        let border = [true, false, true, true, true, true];
+        let exclude = [4u32];
+        let filter = Stage1Filter {
+            in_border: &border,
+            min_area: 15.0,
+            max_area: 55.0,
+            exclude: &exclude,
+        };
+        let mut ts = ThreadStrata::new(
+            StrataSpec {
+                raw_cuts: [1.386, 0.0, -1.099, -1.992],
+                score_a: 1.0,
+                score_b: 0.0,
+                apply_sigmoid: true,
+            },
+            &filter,
+            &meta,
+            7,
+        );
+        // id 0: area 10 (<15, filtered); id 1: out of border; id 2: area 30 -> S1;
+        // id 3: area 40 -> S2; id 4: excluded; id 5: area 60 (>55, filtered)
+        for (id, sc) in [(0, 2.0), (1, 2.0), (2, 2.0), (3, 0.5), (4, 2.0), (5, 2.0)] {
+            ts.observe(id, sc);
+        }
+        assert_eq!(ts.counts, [1, 1, 0, 0]);
+        assert_eq!(ts.samples[0][0].0, 2);
+        assert!(ts.samples[0][0].1 > 0.80);
+        assert_eq!(ts.samples[1][0].0, 3);
+        assert!(ts.samples[1][0].1 > 0.50 && ts.samples[1][0].1 < 0.80);
     }
 }
