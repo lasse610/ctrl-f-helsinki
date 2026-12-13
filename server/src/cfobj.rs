@@ -341,45 +341,58 @@ impl CfObj {
         (out_f, out_c)
     }
 
-    /// Parallel `i8 x i8` max normalized cosine similarity against prototype IDs.
-    pub fn max_proto_sim(&self, pool: &ThreadPool, cand: &[u32], proto_ids: &[usize]) -> Vec<f32> {
-        if proto_ids.is_empty() || cand.is_empty() {
-            return vec![0.0; cand.len()];
+    /// Whitened, L2-normalized `PCA-512` foreground vector (`v_fg[d] / sqrt(eig_fg[d] + 0.025)`).
+    pub fn whitened_fg_unit(&self, id: usize) -> [f32; PCA_DIMS] {
+        let rec = &self.pca_records()[id];
+        let eig = self.eig_fg();
+        let mut out = [0.0f32; PCA_DIMS];
+        let mut norm2 = 0.0f32;
+        for d in 0..PCA_DIMS {
+            let v = (rec.fg_q[d] as f32) / (eig[d] + 0.025).sqrt();
+            out[d] = v;
+            norm2 += v * v;
         }
-        let protos: Vec<([i8; PCA_DIMS], f32, [i8; PCA_DIMS], f32)> = proto_ids
-            .iter()
-            .filter(|&&pid| pid < self.n())
-            .map(|&pid| {
-                let mut vf = self.pca_vec_fg(pid);
-                let mut vc = self.pca_vec_ctx(pid);
-                let nf = vf.iter().map(|&x| x * x).sum::<f32>().sqrt() + 1e-12;
-                let nc = vc.iter().map(|&x| x * x).sum::<f32>().sqrt() + 1e-12;
-                for d in 0..PCA_DIMS { vf[d] /= nf; vc[d] /= nc; }
-                let (qf, sf) = quant_query_512(&vf);
-                let (qc, sc) = quant_query_512(&vc);
-                (qf, sf, qc, sc)
-            })
-            .collect();
+        let inv = 1.0 / (norm2.sqrt() + 1e-12);
+        for v in &mut out {
+            *v *= inv;
+        }
+        out
+    }
 
+    /// Evaluate linear hyperplane `dot(w, whitened_fg_unit(id)) + bias` over candidates in parallel.
+    pub fn whitened_fg_linear(
+        &self,
+        pool: &ThreadPool,
+        cand: &[u32],
+        w: &[f32; PCA_DIMS],
+        bias: f32,
+    ) -> Vec<f32> {
+        if cand.is_empty() {
+            return Vec::new();
+        }
+        let eig = self.eig_fg();
+        let mut inv_eig = [0.0f32; PCA_DIMS];
+        let mut w_eff = [0.0f32; PCA_DIMS];
+        for d in 0..PCA_DIMS {
+            let ie = 1.0 / (eig[d] + 0.025);
+            inv_eig[d] = ie;
+            w_eff[d] = w[d] * ie.sqrt();
+        }
         let mut out = vec![0.0f32; cand.len()];
         let out_ptr = out.as_mut_ptr() as usize;
         let recs = self.pca_records();
         pool.parallel_chunks(cand.len(), |a, b| {
             let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(a), b - a) };
             for (slot, &id) in dst.iter_mut().zip(&cand[a..b]) {
-                let rec = &recs[id as usize];
-                let rf = &rec.fg_q;
-                let rc = &rec.ctx_q;
-                let inv_nf = 1.0 / ((dot_i8_512(rf, rf) as f32).sqrt() + 1e-12);
-                let inv_nc = 1.0 / ((dot_i8_512(rc, rc) as f32).sqrt() + 1e-12);
-                let mut best = -1.0f32;
-                for (pf, sf, pc, sc) in &protos {
-                    let df = dot_i8_512(rf, pf) as f32;
-                    let dc = dot_i8_512(rc, pc) as f32;
-                    let sim = 0.65 * (df * sf * inv_nf) + 0.35 * (dc * sc * inv_nc);
-                    if sim > best { best = sim; }
+                let q = &recs[id as usize].fg_q;
+                let mut dot = 0.0f32;
+                let mut norm2 = 0.0f32;
+                for d in 0..PCA_DIMS {
+                    let qf = q[d] as f32;
+                    dot += qf * w_eff[d];
+                    norm2 += qf * qf * inv_eig[d];
                 }
-                *slot = best;
+                *slot = dot / (norm2.sqrt() + 1e-12) + bias;
             }
         });
         out
