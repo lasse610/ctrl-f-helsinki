@@ -258,6 +258,7 @@ async function refreshViewMatches() {
     viewMatchAbort = new AbortController();
     try {
         viewCandidates = await fetchViewMatches(activeSid, l0, a0, l1, a1, threshold, viewMatchAbort.signal);
+        syncTopBar();
         scheduleDraw();
     }
     catch {

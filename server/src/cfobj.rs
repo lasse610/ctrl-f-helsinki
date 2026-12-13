@@ -622,6 +622,30 @@ impl CfObj {
         out
     }
 
+    /// Exact Hilbert-ordered viewport scan returning `Some(ids)` (in ascending SSD offset order)
+    /// when at most `max_count` objects overlap `[x0..x1, y0..y1]`, or `None` immediately when zoomed out.
+    pub fn viewport_objects_exact(&self, x0: f32, y0: f32, x1: f32, y1: f32, max_count: usize) -> Option<Vec<u32>> {
+        let mut h_cells = self.hilbert_cells_in_box(x0, y0, x1, y1);
+        h_cells.sort_unstable();
+        h_cells.dedup();
+        let cells = self.cell_offsets();
+        let meta = self.meta();
+        let mut out = Vec::with_capacity(512);
+        for h in h_cells {
+            let c0 = cells[h] as usize;
+            let c1 = cells[h + 1] as usize;
+            for (off, m) in meta[c0..c1].iter().enumerate() {
+                if m.bbox_tm35[2] >= x0 && m.bbox_tm35[0] <= x1 && m.bbox_tm35[3] >= y0 && m.bbox_tm35[1] <= y1 {
+                    if out.len() >= max_count {
+                        return None;
+                    }
+                    out.push((c0 + off) as u32);
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// Pick the smallest object whose polygon contains TM35 point `(x, y)`, falling back to nearest center.
     pub fn object_at_tm35(&self, x: f32, y: f32) -> usize {
         let cells = self.cell_offsets();

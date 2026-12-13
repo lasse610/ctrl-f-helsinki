@@ -311,6 +311,7 @@ async function refreshViewMatches(): Promise<void> {
       threshold,
       viewMatchAbort.signal,
     );
+    syncTopBar();
     scheduleDraw();
   } catch {
     // Aborted or transient network error.
