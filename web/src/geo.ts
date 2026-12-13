@@ -128,9 +128,9 @@ export const PLACES: readonly PlaceLabel[] = [
 
 export const STARTERS: readonly StarterQuery[] = [
   { label: 'airplane', q: 'airplane', fly: [24.9575, 60.3145, 16.4] },
-  { label: 'bright red car', q: 'bright red car', fly: [25.0422, 60.1947, 18.4] },
+  { label: 'bright red car', q: 'bright red car', fly: [24.8066, 60.3699, 18.2] },
   { label: 'backyard trampoline', q: 'round black backyard trampoline' },
-  { label: 'boat near pier', q: 'boat or sailboat near wooden pier', fly: [25.0663, 60.1965, 18.0] },
+  { label: 'boat near pier', q: 'boat near pier', fly: [24.8325, 60.1717, 17.6] },
   { label: 'tennis -clay', q: 'tennis court -red clay' },
   { label: 'rare objects', rare: true },
 ];

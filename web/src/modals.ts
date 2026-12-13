@@ -169,7 +169,8 @@ export class AuditModal {
       const meta = document.createElement('div');
       meta.className = 'tmeta';
       const sSpan = document.createElement('span');
-      sSpan.textContent = `${Math.round((tile.prob ?? tile.score) * 100)}%`;
+      sSpan.textContent =
+        tile.prob !== null ? `${Math.round(tile.prob * 100)}%` : `${tile.score.toFixed(1)}σ`;
       const aSpan = document.createElement('span');
       aSpan.textContent = `${Math.round(tile.area)} m²`;
       meta.append(sSpan, aSpan);
@@ -344,7 +345,8 @@ export class AuditModal {
       const meta = document.createElement('div');
       meta.className = 'tmeta';
       const sSpan = document.createElement('span');
-      sSpan.textContent = `${Math.round((d.prob ?? d.score) * 100)}%`;
+      sSpan.textContent =
+        d.prob !== null ? `${Math.round(d.prob * 100)}%` : `${d.score.toFixed(1)}σ`;
       const aSpan = document.createElement('span');
       aSpan.textContent = `${Math.round(d.area)} m²`;
       meta.append(sSpan, aSpan);

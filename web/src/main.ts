@@ -15,7 +15,7 @@ import {
   type SearchQuery,
 } from './api.js';
 import { CameraController } from './camera.js';
-import { mercViewportOffset, screenToLL, STARTERS, targetZoomForArea } from './geo.js';
+import { llToScreen, mercViewportOffset, screenToLL, STARTERS, targetZoomForArea } from './geo.js';
 import { AerialCompositor, HeatRenderer } from './gl.js';
 import { AuditModal } from './modals.js';
 import {
@@ -181,6 +181,12 @@ function itemScore(item: MatchItem): number {
   return isProb && item.prob !== null ? item.prob : item.score;
 }
 
+function formatScore(val: number): string {
+  if (isProb) return `${Math.round(val * 100)}%`;
+  if (rareMode) return `d=${Math.round(val)}`;
+  return `${val.toFixed(1)}σ`;
+}
+
 function visibleMatches(): MatchItem[] {
   const byId = new Map<number, MatchItem>();
   for (const c of candidates) {
@@ -344,13 +350,22 @@ async function runSearch(opts: RunSearchOptions = {}): Promise<void> {
     activeMatchIdx = -1;
     auditModal.resetSession();
 
-    const lo = Math.max(0.05, Number(meta.min_score.toFixed(2)));
-    const hi = Math.min(0.99, Math.max(lo + 0.05, Number(meta.max_score.toFixed(2))));
-    thSlider.min = String(lo);
-    thSlider.max = String(hi);
-    threshold = Math.max(lo, Math.min(hi, meta.suggested_th));
-    thSlider.value = threshold.toFixed(2);
-    thLabel.textContent = `${Math.round(threshold * 100)}%`;
+    if (isProb) {
+      thSlider.min = '0.05';
+      thSlider.max = '0.99';
+      thSlider.step = '0.01';
+      threshold = Math.max(0.05, Math.min(0.99, meta.suggested_th));
+      thSlider.value = threshold.toFixed(2);
+    } else {
+      const lo = Number(Math.min(meta.min_score, meta.suggested_th * 0.5).toFixed(1));
+      const hi = Math.max(lo + 0.5, Number(meta.max_score.toFixed(1)));
+      thSlider.min = String(lo);
+      thSlider.max = String(hi);
+      thSlider.step = '0.1';
+      threshold = Math.max(lo, Math.min(hi, meta.suggested_th));
+      thSlider.value = threshold.toFixed(1);
+    }
+    thLabel.textContent = formatScore(threshold);
 
     heatRenderer.upload(heatF32, heatCount);
     void prefetchThumbs(candidates.slice(0, 80).map((c) => c.id));
@@ -358,14 +373,19 @@ async function runSearch(opts: RunSearchOptions = {}): Promise<void> {
     syncTopBar(true);
     renderDrawer();
     scheduleDraw();
-    void refreshViewMatches();
-    scheduleViewportFetches();
 
     if (opts.flyTarget) {
       camera.flyTo(opts.flyTarget[0], opts.flyTarget[1], opts.flyTarget[2], 620);
-    } else if (opts.autoFly !== false && candidates.length > 0 && cam.zoom < 13.5) {
+    } else if (
+      opts.autoFly !== false &&
+      candidates.length > 0 &&
+      (cam.zoom < 13.5 || countInView() === 0)
+    ) {
       const top = candidates[0];
       camera.flyTo(top.lon, top.lat, targetZoomForArea(top.area), 620);
+    } else {
+      void refreshViewMatches();
+      scheduleViewportFetches();
     }
   } catch (err) {
     if ((err as Error).name !== 'AbortError') {
@@ -403,16 +423,21 @@ function clearSearch(): void {
 
 // ── Top Bar, Status Pill, Drawer & Popover ────────────────────────────────────
 function countInView(): number {
-  if (heatCount === 0) return visibleMatches().length;
+  let matchesInView = 0;
+  for (const m of visibleMatches()) {
+    const [sx, sy] = llToScreen(cam, m.lon, m.lat);
+    if (sx >= 0 && sx <= cam.width && sy >= 0 && sy <= cam.height) matchesInView++;
+  }
+  if (heatCount === 0) return matchesInView;
   const { worldPx, ox, oy } = mercViewportOffset(cam);
-  let count = 0;
+  let heatInView = 0;
   for (let i = 0; i < heatCount; i++) {
     if (heatF32[i * 3 + 2] < threshold) continue;
     const sx = heatF32[i * 3] * worldPx + ox;
     const sy = heatF32[i * 3 + 1] * worldPx + oy;
-    if (sx >= 0 && sx <= cam.width && sy >= 0 && sy <= cam.height) count++;
+    if (sx >= 0 && sx <= cam.width && sy >= 0 && sy <= cam.height) heatInView++;
   }
-  return Math.max(count, visibleMatches().length);
+  return Math.max(heatInView, matchesInView);
 }
 
 /** Dirty-checked status bar update using `.textContent` only (zero XSS, zero 60 FPS DOM churn). */
@@ -493,7 +518,7 @@ function renderDrawer(): void {
   const matches = visibleMatches();
   drawerTitle.textContent = rareMode ? 'Rare Objects' : lastText || 'Visual Search';
   shownCnt.textContent = `${matches.length} shown`;
-  thLabel.textContent = `${Math.round(threshold * 100)}%`;
+  thLabel.textContent = formatScore(threshold);
   if (!drawer.classList.contains('open')) return;
 
   drawerBody.innerHTML = '';
@@ -538,7 +563,7 @@ function renderDrawer(): void {
     const meta = document.createElement('div');
     meta.className = 'meta';
     const scSpan = document.createElement('span');
-    scSpan.textContent = `${Math.round(itemScore(m) * 100)}%`;
+    scSpan.textContent = formatScore(itemScore(m));
     const arSpan = document.createElement('span');
     arSpan.textContent = `${Math.round(m.area)} m²`;
     meta.append(scSpan, arSpan);
@@ -583,7 +608,7 @@ function addFeedback(id: number, positive: boolean): void {
 function openMapPop(target: MatchItem | ViewportObject, sx: number, sy: number): void {
   popTarget = target;
   applyThumb(mpImg, target.id);
-  const scorePart = 'score' in target ? ` · ${Math.round(itemScore(target) * 100)}%` : '';
+  const scorePart = 'score' in target ? ` · ${formatScore(itemScore(target))}` : '';
   mpLbl.textContent = `${Math.round(target.area)} m²${scorePart}`;
   mapPop.style.left = `${Math.max(140, Math.min(cam.width - 140, sx))}px`;
   mapPop.style.top = `${Math.max(76, sy - 14)}px`;
@@ -617,7 +642,7 @@ function handleMapHover(sx: number, sy: number, onCanvas: boolean): void {
   const hovered = mHit ?? vpHit;
   if (hovered) {
     hoverPill.textContent = mHit
-      ? `${Math.round(itemScore(mHit) * 100)}% · ${Math.round(mHit.area)} m²`
+      ? `${formatScore(itemScore(mHit))} · ${Math.round(mHit.area)} m²`
       : `${Math.round(hovered.area)} m² · click to search`;
     hoverPill.style.left = `${sx + 14}px`;
     hoverPill.style.top = `${sy - 12}px`;
@@ -697,7 +722,7 @@ el<'button'>('openCount').onclick = () => auditModal.open('cnt');
 
 thSlider.addEventListener('input', () => {
   threshold = parseFloat(thSlider.value);
-  thLabel.textContent = `${Math.round(threshold * 100)}%`;
+  thLabel.textContent = formatScore(threshold);
   renderDrawer();
   syncTopBar(true);
   scheduleDraw();
