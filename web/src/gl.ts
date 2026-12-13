@@ -143,10 +143,11 @@ export class AerialCompositor {
     viewWidth: number,
     viewHeight: number,
   ): void {
-    if (!entry.ok || !entry.img) return;
+    if (!entry.ok) return;
     if (this.gl) {
       const gl = this.gl;
       if (!entry.tex) {
+        if (!entry.img) return;
         const tex = gl.createTexture();
         if (!tex) return;
         gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -170,7 +171,7 @@ export class AerialCompositor {
       );
       gl.uniform1f(this.uAlpha, alpha);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    } else if (this.ctx2d) {
+    } else if (this.ctx2d && entry.img) {
       this.ctx2d.globalAlpha = alpha;
       this.ctx2d.drawImage(entry.img, sx, sy, size + 0.5, size + 0.5);
       this.ctx2d.globalAlpha = 1;

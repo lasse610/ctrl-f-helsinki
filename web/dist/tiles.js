@@ -5,7 +5,7 @@
 import { isViewportInsideBorder, lonLatToMerc } from './geo.js';
 const MAX_TILE_CACHE = 4500;
 const MAX_CONCURRENT_BLOCKS = 6;
-const BLOCK_SPAN = 4; // 4×4 Hilbert tile block
+const BLOCK_SPAN = 2; // 2×2 Hilbert tile block (/tile_block2)
 export class TileManager {
     compositor;
     bgCanvas;
@@ -189,12 +189,12 @@ export class TileManager {
                     const ctx = tx >> 2;
                     const cty = ty >> 2;
                     if (!this.cache.has(tileKey(cz, ctx, cty))) {
-                        this.queueBlock(cz, ctx >> 2, cty >> 2, 0, 2);
+                        this.queueBlock(cz, ctx >> 1, cty >> 1, 0, 2);
                     }
                 }
                 const dx = tx + 0.5 - cx;
                 const dy = ty + 0.5 - cy;
-                this.queueBlock(tz, tx >> 2, ty >> 2, dx * dx + dy * dy, priority);
+                this.queueBlock(tz, tx >> 1, ty >> 1, dx * dx + dy * dy, priority);
             }
             drawFallbackChain(tx, ty);
         };
@@ -229,7 +229,7 @@ export class TileManager {
             return;
         const dx = tx + 0.5 - cx;
         const dy = ty + 0.5 - cy;
-        this.queueBlock(z, tx >> 2, ty >> 2, dx * dx + dy * dy, 0);
+        this.queueBlock(z, tx >> 1, ty >> 1, dx * dx + dy * dy, 0);
     }
     queueBlock(z, bx, by, dist2, priority) {
         const key = `b2:${z}/${bx}/${by}`;

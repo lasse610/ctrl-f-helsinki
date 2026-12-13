@@ -34,7 +34,7 @@ import type {
   ViewportObject,
 } from './types.js';
 
-const CONF: AppConfig = window.__CONF__;
+const CONF: AppConfig = window.CTRLF_CONF;
 const [B0, A0, B1, A1] = CONF.bounds;
 
 function el<K extends keyof HTMLElementTagNameMap>(id: string): HTMLElementTagNameMap[K] {

@@ -11,7 +11,7 @@ import { AerialCompositor, HeatRenderer } from './gl.js';
 import { AuditModal } from './modals.js';
 import { drawOverlay, hitTestMatch, hitTestViewportPoly, updateScaleBar, } from './overlay.js';
 import { TileManager } from './tiles.js';
-const CONF = window.__CONF__;
+const CONF = window.CTRLF_CONF;
 const [B0, A0, B1, A1] = CONF.bounds;
 function el(id) {
     return document.getElementById(id);

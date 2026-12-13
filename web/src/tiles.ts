@@ -9,7 +9,7 @@ import type { Camera, LonLat, TileEntry } from './types.js';
 
 const MAX_TILE_CACHE = 4500;
 const MAX_CONCURRENT_BLOCKS = 6;
-const BLOCK_SPAN = 4; // 4×4 Hilbert tile block
+const BLOCK_SPAN = 2; // 2×2 Hilbert tile block (/tile_block2)
 
 interface BlockJob {
   key: string;
@@ -214,12 +214,12 @@ export class TileManager {
           const ctx = tx >> 2;
           const cty = ty >> 2;
           if (!this.cache.has(tileKey(cz, ctx, cty))) {
-            this.queueBlock(cz, ctx >> 2, cty >> 2, 0, 2);
+            this.queueBlock(cz, ctx >> 1, cty >> 1, 0, 2);
           }
         }
         const dx = tx + 0.5 - cx;
         const dy = ty + 0.5 - cy;
-        this.queueBlock(tz, tx >> 2, ty >> 2, dx * dx + dy * dy, priority);
+        this.queueBlock(tz, tx >> 1, ty >> 1, dx * dx + dy * dy, priority);
       }
       drawFallbackChain(tx, ty);
     };
@@ -262,7 +262,7 @@ export class TileManager {
     if (this.cache.has(tileKey(z, tx, ty))) return;
     const dx = tx + 0.5 - cx;
     const dy = ty + 0.5 - cy;
-    this.queueBlock(z, tx >> 2, ty >> 2, dx * dx + dy * dy, 0);
+    this.queueBlock(z, tx >> 1, ty >> 1, dx * dx + dy * dy, 0);
   }
 
   private queueBlock(z: number, bx: number, by: number, dist2: number, priority: number): void {

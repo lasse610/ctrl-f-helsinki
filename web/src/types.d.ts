@@ -132,6 +132,6 @@ export interface StarterQuery {
 
 declare global {
   interface Window {
-    __CONF__: AppConfig;
+    CTRLF_CONF: AppConfig;
   }
 }

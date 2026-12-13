@@ -193,7 +193,12 @@ fn route(st: &AppState, req: &Request) -> Response {
     if p == "/" {
         return Response::ok("text/html; charset=utf-8", st.ui_html.clone());
     }
-    if let Some(asset) = p.strip_prefix("/web/") {
+    if let Some(rest) = p.strip_prefix("/web/") {
+        // Strip optional version prefix like `/web/v2/...` so asset deploys bypass CDN cache.
+        let asset = match rest.split_once('/') {
+            Some((seg, tail)) if seg.starts_with('v') && seg[1..].bytes().all(|b| b.is_ascii_digit()) => tail,
+            _ => rest,
+        };
         if let Some((ct, bytes)) = st.web_assets.get(asset) {
             return Response::cached(ct, "public, max-age=300", bytes.clone());
         }
