@@ -1,10 +1,10 @@
 /**
  * Tile cache, binary pack decoders (`/tile_pyramid`, `/tile_shaft`, `/tile_block2`),
- * abortable viewport queue, and dark Carto basemap outside the Helsinki metro border.
+ * abortable viewport queue, and dark Esri basemap clipped outside the Helsinki metro border.
  */
 
 import { AerialCompositor } from './gl.js';
-import { isViewportInsideBorder, lonLatToMerc } from './geo.js';
+import { isViewportInsideBorder, llToScreen, lonLatToMerc } from './geo.js';
 import type { Camera, LonLat, TileEntry } from './types.js';
 
 const TILE_EPOCH = 'v2'; // Bump whenever `.cftil` tiles are patched so immutable CDN/browser caches refresh.
@@ -88,8 +88,13 @@ export class TileManager {
     return this.drawAerial(cam, now);
   }
 
+  /**
+   * Draw the dark Esri basemap strictly OUTSIDE `this.border` (layered over `aerialcv`),
+   * simultaneously providing dark geographic context and cleanly clipping off WMS nodata
+   * white tile borders along the municipal boundary.
+   */
   private drawBasemap(cam: Camera): void {
-    if (isViewportInsideBorder(cam, this.border) && cam.zoom >= 13.0) {
+    if (!this.border || this.border.length < 3 || isViewportInsideBorder(cam, this.border)) {
       if (this.lastBaseSig !== 'hidden') {
         this.bgCtx.clearRect(0, 0, cam.width, cam.height);
         this.lastBaseSig = 'hidden';
@@ -102,7 +107,8 @@ export class TileManager {
     this.lastBaseSig = sig;
     this.baseDirty = false;
 
-    const tz = Math.max(10, Math.min(18, Math.floor(cam.zoom)));
+    // Esri World_Dark_Gray_Base provides clean dark tiles up to z=16 (z=17+ shows "not yet available").
+    const tz = Math.max(9, Math.min(16, Math.floor(cam.zoom)));
     const scale = Math.pow(2, cam.zoom - tz);
     const tilePx = 256 * scale;
     const n = 1 << tz;
@@ -113,6 +119,18 @@ export class TileManager {
     const x1 = Math.ceil(cx + cam.width / (2 * tilePx)) + 1;
     const y0 = Math.floor(cy - cam.height / (2 * tilePx)) - 1;
     const y1 = Math.ceil(cy + cam.height / (2 * tilePx)) + 1;
+
+    this.bgCtx.clearRect(0, 0, cam.width, cam.height);
+    this.bgCtx.save();
+    this.bgCtx.beginPath();
+    this.bgCtx.rect(0, 0, cam.width, cam.height);
+    for (let i = 0; i < this.border.length; i++) {
+      const [sx, sy] = llToScreen(cam, this.border[i][0], this.border[i][1]);
+      if (i === 0) this.bgCtx.moveTo(sx, sy);
+      else this.bgCtx.lineTo(sx, sy);
+    }
+    this.bgCtx.closePath();
+    this.bgCtx.clip('evenodd');
 
     this.bgCtx.fillStyle = '#090c11';
     this.bgCtx.fillRect(0, 0, cam.width, cam.height);
@@ -127,6 +145,7 @@ export class TileManager {
         if (t.ok) this.bgCtx.drawImage(t.img, sx, sy, tilePx + 0.5, tilePx + 0.5);
       }
     }
+    this.bgCtx.restore();
   }
 
   private getBaseTile(z: number, x: number, y: number): BaseTile {
@@ -141,7 +160,7 @@ export class TileManager {
       this.baseDirty = true;
       this.onTileReady();
     };
-    img.src = `https://a.basemaps.cartocdn.com/dark_all/${z}/${x}/${y}.png`;
+    img.src = `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/${z}/${y}/${x}`;
     if (this.baseCache.size > 400) {
       const oldest = this.baseCache.keys().next().value;
       if (oldest) this.baseCache.delete(oldest);

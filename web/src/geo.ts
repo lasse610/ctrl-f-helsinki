@@ -73,12 +73,29 @@ export function isViewportInsideBorder(cam: Camera, border: readonly LonLat[] | 
   if (!border || border.length < 3) return false;
   const [l0, a1] = screenToLL(cam, 0, 0);
   const [l1, a0] = screenToLL(cam, cam.width, cam.height);
-  return (
-    pointInPoly(l0, a0, border) &&
-    pointInPoly(l1, a0, border) &&
-    pointInPoly(l0, a1, border) &&
-    pointInPoly(l1, a1, border)
-  );
+  if (
+    !pointInPoly(l0, a0, border) ||
+    !pointInPoly(l1, a0, border) ||
+    !pointInPoly(l0, a1, border) ||
+    !pointInPoly(l1, a1, border)
+  ) {
+    return false;
+  }
+  // Concave-polygon guard: reject if any border edge's bbox overlaps the viewport
+  // so notches like the Vantaa northern border still get exterior masking.
+  for (let i = 0, j = border.length - 1; i < border.length; j = i++) {
+    const [x0, y0] = border[j];
+    const [x1, y1] = border[i];
+    if (
+      Math.max(x0, x1) >= l0 &&
+      Math.min(x0, x1) <= l1 &&
+      Math.max(y0, y1) >= a0 &&
+      Math.min(y0, y1) <= a1
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Corner-cutting Chaikin smoothing for large building/structure outlines (>= 120 m²). */
