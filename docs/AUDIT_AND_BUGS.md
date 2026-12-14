@@ -109,6 +109,16 @@ Status legend:
 - **Where:** `server/src/engine.rs` (`QeParams`, `QueryScorer::Text`, `view_matches`, `slice_session_in_box`, `dedup_spatial`).
 - **Fix:** Persisted `QeParams` (`wf_p`, `wc_p`, `qe_ctx_w`, `l_lo`, `z_lo`, `slope`, `aux_weight`) directly on `QueryScorer::Text` so zoomed-in `/view_matches` reproduces exact Whitened-QE scores via zero-syscall `stage2_rerank_dual_mmap` (verified live on `projects-fsn1-vps`: `diff = 0.000000` on `"car"` and `"refined (5+/5-)"` across the 2,500-object zoom boundary); raised viewport caps to `1,200` (exact) / `1,000` (session slice) with `3x` dedup scan headroom. Deployed as `web/v7` (`23/23` Rust tests, `0` Clippy warnings).
 
+### 3.8 Zero-shot color queries (`"red car"`, `"blue boat"`, etc.) suffered 56.7% recall and white-car context bleed (**FIXED & DEPLOYED**)
+- **Where:** `server/src/cfobj.rs` (`stage2_fg_softmax_mmap`), `server/src/engine.rs` (`parse_color_query`, `ColorAttrParams`, `QueryScorer::ColorAttr`, `score_color_text`).
+- **Root cause:** In SigLIP 2's embedding space, `E("red car")` is ~90% `E("car")` and ~10% color direction. Because `dim28` weakened `V_fg` on red cars, `compute_ctx_dominance` set `w_ctx = 0.37` and bled red context onto adjacent pure-white cars (`L = 89-91, chroma = 1.6-2.6` were 12/12 of the top false positives in Lot A), while genuine fire-engine red cars (`a* = +40`) scored only `0.23-0.37` (`17/30 = 56.7%` recall at `0.50`, `AP = 0.825`).
+- **Fix:** Implemented zero-shot Bayes' rule color-attribute scoring for `[intensity?] <color> <noun>` queries:
+  `P(color, noun | v) = softmax_c(L_fg(c, noun))[target] * P_obj(noun | v_fg, v_ctx)^0.40`,
+  where competing color directions use zero-ms anchor offsets `normalize(T(noun) + (T("<c> object") - T("object")))` across `7` canonical colors (`red, white, black, blue, gray, yellow, green`; warmed once at boot), evaluated via SIMD `stage2_fg_softmax_mmap` (pure `V_fg`, zero neighbor context bleed), gated by `P_obj = max(P_fg(noun), P_ctx(noun) * clamp(P_fg(noun) / 0.03, 0, 1))`, with contrastive Stage-1 candidate retrieval and `suggested_th = 0.40`.
+- **Verified empirically:**
+  - **Lot A `"red car"` (`30` red vs `899` non-red):** **AP `0.825 -> 0.958`**, **`@0.50`: `24/30` (`80%` R, `100.0%` P, `0` FP)**, **`@0.40` (default): `28/30` (`93.3%` R, `96.6%` P, `1` FP)** in `144 ms`.
+  - **44-cell city-wide Area Frame (`881` objects incl. `359` non-vehicles):** 4-color mean AP jumped **`0.644 -> 0.824`** (`red: 0.637 -> 0.875`, `white: 0.904 -> 0.967`, `black: 0.559 -> 0.754`, `blue: 0.475 -> 0.719`).
+
 ---
 
 ## 4. Experiment Outputs

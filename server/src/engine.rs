@@ -117,6 +117,25 @@ struct QeParams {
     aux_weight: f32,
 }
 
+const CANON_COLORS: [&str; 7] = ["red", "white", "black", "blue", "gray", "yellow", "green"];
+
+/// Zero-shot Bayes' rule color-attribute scorer:
+/// `P(color, noun | v) = P(color | noun, v_fg) * P(noun | v_fg, v_ctx)^0.40`.
+/// Uses pure-`V_fg` softmax over competing colors (zero neighbor context bleed, cancels out the
+/// shared noun component) gated by a safe `fg/ctx` objectness prior (rescues dark/shadowed
+/// objects while crushing off-class colored objects like red roofs or shipping containers).
+#[derive(Clone)]
+struct ColorAttrParams {
+    q_noun_fg: [f32; PCA_DIMS],
+    b_noun_fg: f32,
+    q_noun_ctx: [f32; PCA_DIMS],
+    b_noun_ctx: f32,
+    color_queries: Vec<([f32; PCA_DIMS], f32)>,
+    target_idx: usize,
+    tau: f32,
+    gamma: f32,
+}
+
 /// Reusable exact Stage-2 scorer stored in `QuerySession` so zoomed-in `/view_matches`
 /// scores every object in the viewport directly via Hilbert cells (zero global top-5,000 dropouts).
 #[derive(Clone)]
@@ -129,6 +148,10 @@ enum QueryScorer {
         w_ctx: f32,
         is_prob: bool,
         qe: Option<Box<QeParams>>,
+        clf: Option<LinearClf>,
+    },
+    ColorAttr {
+        params: Box<ColorAttrParams>,
         clf: Option<LinearClf>,
     },
     Visual {
@@ -169,6 +192,16 @@ impl QueryScorer {
                     Some(c) => {
                         let delta = db.whitened_fg_linear(pool, ids, &c.w, c.b);
                         apply_text_clf(ids, &base_sc, &delta, *is_prob, c)
+                    }
+                }
+            }
+            QueryScorer::ColorAttr { params, clf } => {
+                let base_sc = score_color_attr_ids(db, pool, ids, params);
+                match clf {
+                    None => base_sc,
+                    Some(c) => {
+                        let delta = db.whitened_fg_linear(pool, ids, &c.w, c.b);
+                        apply_text_clf(ids, &base_sc, &delta, true, c)
                     }
                 }
             }
@@ -287,10 +320,14 @@ impl QueryEngine {
         }
     }
 
-    /// Pre-fault hot Stage-1 codes and active Transformer layers on a background thread.
+    /// Pre-fault hot Stage-1 codes, active Transformer layers, and the 8 fixed color-anchor prompts.
     pub fn warm_hot_memory(&self) {
         let _ = self.db.warm_hot_sections();
         let _ = self.text.warm_layers();
+        let _ = self.embed_text("object");
+        for c in CANON_COLORS {
+            let _ = self.embed_text(&format!("{c} object"));
+        }
     }
 
     #[inline]
@@ -872,6 +909,84 @@ impl QueryEngine {
         (out, bg_weight_scale)
     }
 
+    fn score_color_text(
+        &self,
+        db: &CfObj,
+        color: &'static str,
+        noun: &str,
+        filter: &Stage1Filter<'_>,
+    ) -> SingleTextResult {
+        let want = Self::stage1_want(db, 8_000);
+        let v_noun = self.embed_text(noun);
+        let v_obj = self.embed_text("object");
+        let (q_noun_fg, b_noun_fg) = CfObj::project_query(&v_noun, db.mu_fg(), db.proj_fg());
+        let (q_noun_ctx, b_noun_ctx) = CfObj::project_query(&v_noun, db.mu_ctx(), db.proj_ctx());
+
+        let mut palette: Vec<&'static str> = CANON_COLORS.to_vec();
+        let target_idx = match palette.iter().position(|&c| c == color) {
+            Some(i) => i,
+            None => {
+                palette.push(color);
+                palette.len() - 1
+            }
+        };
+        let mut color_queries: Vec<([f32; PCA_DIMS], f32)> = Vec::with_capacity(palette.len());
+        for &c in &palette {
+            let vc_obj = self.embed_text(&format!("{c} object"));
+            let mut vc = [0.0f32; FULL_DIMS];
+            for d in 0..FULL_DIMS {
+                vc[d] = v_noun[d] + (vc_obj[d] - v_obj[d]);
+            }
+            l2_normalize(&mut vc);
+            color_queries.push(CfObj::project_query(&vc, db.mu_fg(), db.proj_fg()));
+        }
+
+        // Contrastive Stage-1 query pulls every city-wide candidate of the target color + noun
+        // without drowning in the majority color (e.g. white cars when searching "red car").
+        let n_comp = (color_queries.len() - 1).max(1) as f32;
+        let mut q_s1_fg = [0.0f32; PCA_DIMS];
+        let q_target = &color_queries[target_idx].0;
+        for d in 0..PCA_DIMS {
+            let mut comp_sum = 0.0f32;
+            for (ci, (qc, _)) in color_queries.iter().enumerate() {
+                if ci != target_idx {
+                    comp_sum += qc[d];
+                }
+            }
+            q_s1_fg[d] = q_target[d] - 0.55 * (comp_sum / n_comp) + 0.35 * q_noun_fg[d];
+        }
+        let r_col = db.stage1_sq4_scan(&self.pool, false, &q_s1_fg, want, filter, None);
+        let r_raw = db.stage1_sq4_scan(&self.pool, false, q_target, want / 2, filter, None);
+        let r_ctx = db.stage1_sq4_scan(&self.pool, true, &q_noun_ctx, want / 2, filter, None);
+        let mut cand = r_col.ids;
+        cand.extend_from_slice(&r_raw.ids);
+        cand.extend_from_slice(&r_ctx.ids);
+        cand.sort_unstable();
+        cand.dedup();
+
+        let params = Box::new(ColorAttrParams {
+            q_noun_fg,
+            b_noun_fg,
+            q_noun_ctx,
+            b_noun_ctx,
+            color_queries,
+            target_idx,
+            tau: 1.0,
+            gamma: 0.40,
+        });
+        let scores = score_color_attr_ids(db, &self.pool, &cand, &params);
+        let scorer = QueryScorer::ColorAttr { params, clf: None };
+        SingleTextResult {
+            ids: cand,
+            scores,
+            is_prob: true,
+            mode: format!("color ({color} {noun})"),
+            w_ctx: 0.0,
+            s1_strata: None,
+            scorer,
+        }
+    }
+
     fn score_single_text(
         &self,
         db: &CfObj,
@@ -879,6 +994,9 @@ impl QueryEngine {
         use_qe: bool,
         filter: &Stage1Filter<'_>,
     ) -> SingleTextResult {
+        if let Some((color, noun)) = parse_color_query(expr) {
+            return self.score_color_text(db, color, &noun, filter);
+        }
         let want = Self::stage1_want(db, 8_000);
         let (tv, is_contrastive) = self.embed_contrastive(expr);
         let (qf_p, bf) = CfObj::project_query(&tv, db.mu_fg(), db.proj_fg());
@@ -1262,7 +1380,7 @@ impl QueryEngine {
             .collect();
         let (ids, scores) = dedup_spatial(&self.db, &ord_ids, &ord_sc, 18_000, raw.is_prob, if rare { 40.0 } else { 0.0 });
         let suggested_th = if raw.is_prob {
-            0.50
+            if matches!(raw.scorer, QueryScorer::ColorAttr { .. }) { 0.40 } else { 0.50 }
         } else if rare {
             scores.get(50.min(scores.len().saturating_sub(1))).copied().unwrap_or(25.0)
         } else {
@@ -1654,6 +1772,84 @@ fn keep_top_n(ids: &mut Vec<u32>, sc: &mut Vec<f32>, top_n: usize) {
     *sc = ns;
 }
 
+fn score_color_attr_ids(
+    db: &CfObj,
+    pool: &ThreadPool,
+    ids: &[u32],
+    params: &ColorAttrParams,
+) -> Vec<f32> {
+    let (cf, cc) = db.stage2_rerank_dual(
+        pool,
+        ids,
+        &params.q_noun_fg,
+        params.b_noun_fg,
+        &params.q_noun_ctx,
+        params.b_noun_ctx,
+    );
+    let p_col = db.stage2_fg_softmax_mmap(
+        pool,
+        ids,
+        &params.color_queries,
+        params.target_idx,
+        params.tau,
+    );
+    let ls = db.hdr.logit_scale;
+    let lb = db.hdr.logit_bias;
+    let mut out = Vec::with_capacity(ids.len());
+    for i in 0..ids.len() {
+        let pf = sigmoid(ls * cf[i] + lb);
+        let pc = sigmoid(ls * cc[i] + lb);
+        // Safe fg/ctx objectness gate: rescues shadowed/black objects (pf ~ 0.08, pc ~ 0.55)
+        // while keeping pure-context neighbor bleed (pf ~ 0.0005) strictly crushed.
+        let p_obj = pf.max(pc * (pf / 0.03).clamp(0.0, 1.0));
+        out.push(p_col[i] * p_obj.clamp(1e-6, 1.0).powf(params.gamma));
+    }
+    out
+}
+
+/// Detect `[intensity?] <color> <noun>` queries (e.g. `"red car"`, `"bright red car"`, `"dark blue boat"`)
+/// for Bayes' rule competing-color softmax scoring. Returns `None` on explicit `-neg` algebra or bare colors.
+fn parse_color_query(expr: &str) -> Option<(&'static str, String)> {
+    let trimmed = expr.trim();
+    if trimmed.contains(" -") {
+        return None;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    let mut idx = 0usize;
+    let w0 = words[0].to_ascii_lowercase();
+    if matches!(w0.as_str(), "bright" | "vivid" | "dark" | "light" | "deep" | "pale") {
+        if words.len() < 3 {
+            return None;
+        }
+        idx = 1;
+    }
+    let cw = words[idx].to_ascii_lowercase();
+    let canon: &'static str = match cw.as_str() {
+        "red" | "crimson" | "scarlet" | "maroon" => "red",
+        "white" => "white",
+        "black" => "black",
+        "blue" | "navy" => "blue",
+        "gray" | "grey" | "silver" => "gray",
+        "yellow" | "gold" => "yellow",
+        "green" => "green",
+        "orange" => "orange",
+        "brown" => "brown",
+        "pink" => "pink",
+        "purple" | "violet" => "purple",
+        "cyan" | "turquoise" | "teal" => "cyan",
+        "beige" | "tan" => "beige",
+        _ => return None,
+    };
+    let noun = words[idx + 1..].join(" ");
+    if noun.is_empty() {
+        return None;
+    }
+    Some((canon, noun))
+}
+
 fn parse_contrastive(expr: &str) -> (String, Vec<String>) {
     let mut parts = expr.split(" -");
     let pos = parts.next().unwrap_or("").trim().to_string();
@@ -1900,6 +2096,14 @@ mod tests {
             Some(("boat or sailboat".to_string(), SpatialRel::Near(25.0), "wooden pier".to_string()))
         );
         assert_eq!(parse_spatial_query("backyard trampoline"), None);
+
+        assert_eq!(parse_color_query("red car"), Some(("red", "car".to_string())));
+        assert_eq!(parse_color_query("bright red car"), Some(("red", "car".to_string())));
+        assert_eq!(parse_color_query("dark blue wooden boat"), Some(("blue", "wooden boat".to_string())));
+        assert_eq!(parse_color_query("silver van"), Some(("gray", "van".to_string())));
+        assert_eq!(parse_color_query("red car -white car"), None);
+        assert_eq!(parse_color_query("red"), None);
+        assert_eq!(parse_color_query("swimming pool"), None);
     }
 
     #[test]
