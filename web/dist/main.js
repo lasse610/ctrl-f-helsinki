@@ -67,6 +67,8 @@ let negIds = [];
 let rareMode = false;
 let isProb = false;
 let threshold = 0.5;
+let suggestedTh = 0.5;
+let serverTotalMatches = 0;
 let candidates = [];
 let viewCandidates = [];
 let anchors = [];
@@ -277,6 +279,8 @@ async function runSearch(opts = {}) {
         const { meta, heatF32: nextHeat, heatCount: nextCount } = await fetchSearch(currentQuery(), searchAbort.signal);
         activeSid = meta.sid;
         isProb = meta.is_prob;
+        suggestedTh = meta.suggested_th;
+        serverTotalMatches = meta.total_matches;
         candidates = meta.candidates;
         viewCandidates = [];
         viewMatchSig = '';
@@ -344,6 +348,7 @@ function clearSearch() {
     joinMeta = null;
     heatF32 = new Float32Array(0);
     heatCount = 0;
+    serverTotalMatches = 0;
     activeMatchIdx = -1;
     hoveredMatch = null;
     txtInput.value = '';
@@ -377,14 +382,24 @@ function countInView() {
     }
     return Math.max(heatInView, matchesInView);
 }
+function countTotalMatches(matches) {
+    let heatAbove = 0;
+    for (let i = 0; i < heatCount; i++) {
+        if (heatF32[i * 3 + 2] >= threshold)
+            heatAbove++;
+    }
+    const atDefault = Math.abs(threshold - suggestedTh) < 1e-3;
+    return Math.max(heatAbove, matches.length, atDefault ? serverTotalMatches : 0);
+}
 /** Dirty-checked status bar update using `.textContent` only (zero XSS, zero 60 FPS DOM churn). */
 function syncTopBar(force = false) {
     const active = hasActiveSearch();
     const matches = active ? visibleMatches() : [];
     const inView = active ? countInView() : 0;
+    const total = active ? Math.max(inView, countTotalMatches(matches)) : 0;
     const drawerOpen = drawer.classList.contains('open');
     const joinSig = joinMeta ? `${joinMeta.lhs}|${joinMeta.rel}|${joinMeta.dist_m}|${joinMeta.rhs}` : '';
-    const sig = `${active}|${matches.length}|${activeMatchIdx}|${inView}|${drawerOpen}|${joinSig}`;
+    const sig = `${active}|${matches.length}|${total}|${activeMatchIdx}|${inView}|${drawerOpen}|${joinSig}`;
     if (!force && sig === lastStatusSig)
         return;
     lastStatusSig = sig;
@@ -395,7 +410,7 @@ function syncTopBar(force = false) {
     if (!active)
         return;
     matchPos.textContent =
-        activeMatchIdx >= 0 ? `${activeMatchIdx + 1}/${matches.length}` : `${matches.length}`;
+        activeMatchIdx >= 0 ? `${activeMatchIdx + 1}/${matches.length}` : total.toLocaleString();
     if (joinMeta) {
         stJoin.style.display = 'inline-flex';
         stJoinL.textContent = joinMeta.lhs;
@@ -449,8 +464,12 @@ function setDrawerOpen(open) {
 }
 function renderDrawer() {
     const matches = visibleMatches();
+    const total = Math.max(countInView(), countTotalMatches(matches));
     drawerTitle.textContent = rareMode ? 'Rare Objects' : lastText || 'Visual Search';
-    shownCnt.textContent = `${matches.length} shown`;
+    shownCnt.textContent =
+        total > matches.length
+            ? `${total.toLocaleString()} matches`
+            : `${matches.length.toLocaleString()} shown`;
     thLabel.textContent = formatScore(threshold);
     if (!drawer.classList.contains('open'))
         return;
