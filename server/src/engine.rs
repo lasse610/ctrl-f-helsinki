@@ -193,12 +193,39 @@ impl QueryEngine {
     }
 
     pub fn config_info(&self) -> EngineConfigInfo {
+        let n_objects = if self.in_border.is_empty() {
+            self.db.n()
+        } else {
+            self.in_border.iter().filter(|&&ok| ok).count()
+        };
         EngineConfigInfo {
             bounds_wgs: self.db.hdr.bounds_wgs,
-            n_objects: self.db.n(),
+            n_objects,
             n_coarse: self.db.hdr.n_coarse,
             year: self.year,
         }
+    }
+
+    /// Apply a 1-bit-per-object exclusion bitmask (`ceil(N / 8)` bytes) onto `in_border`,
+    /// cleanly removing double-indexed border-overlap ghost objects without rebuilding `.cfobj`.
+    pub fn apply_exclude_mask(&mut self, path: &Path) -> usize {
+        let Ok(bits) = fs::read(path) else { return 0 };
+        let n = self.db.n();
+        if self.in_border.is_empty() {
+            self.in_border = vec![true; n];
+        }
+        let mut removed = 0usize;
+        for id in 0..n {
+            let byte = id >> 3;
+            if byte >= bits.len() {
+                break;
+            }
+            if ((bits[byte] >> (id & 7)) & 1) != 0 && self.in_border[id] {
+                self.in_border[id] = false;
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Pre-fault hot Stage-1 codes, active Transformer layers, and the 8 fixed color-anchor prompts.
@@ -539,7 +566,7 @@ impl QueryEngine {
 
     pub fn pick_object(&self, lon: f64, lat: f64) -> MatchItem {
         let (x, y) = wgs84_to_tm35(lon, lat);
-        let id = self.db.object_at_tm35(x as f32, y as f32);
+        let id = self.db.object_at_tm35(x as f32, y as f32, &self.in_border);
         pack_item(&self.db, id, 1.0, None)
     }
 

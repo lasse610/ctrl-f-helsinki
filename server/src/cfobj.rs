@@ -767,15 +767,19 @@ impl CfObj {
         Some(out)
     }
 
-    /// Pick the smallest object whose polygon contains TM35 point `(x, y)`, falling back to nearest center.
-    pub fn object_at_tm35(&self, x: f32, y: f32) -> usize {
+    /// Pick the smallest valid object whose polygon contains TM35 point `(x, y)`, falling back to nearest center.
+    pub fn object_at_tm35(&self, x: f32, y: f32, in_border: &[bool]) -> usize {
         let cells = self.cell_offsets();
         let meta = self.meta();
+        let allowed = |id: usize| in_border.is_empty() || in_border[id];
         let mut best_hit: Option<(usize, f32)> = None;
         for h in self.hilbert_cells_in_box(x - 100.0, y - 100.0, x + 100.0, y + 100.0) {
             let c0 = cells[h] as usize;
             let c1 = cells[h + 1] as usize;
             for (id, m) in meta[c0..c1].iter().enumerate().map(|(o, m)| (c0 + o, m)) {
+                if !allowed(id) {
+                    continue;
+                }
                 let b = m.bbox_tm35;
                 if x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] {
                     let rx = (x - b[0]) / (b[2] - b[0]).max(1e-6);
@@ -797,6 +801,9 @@ impl CfObj {
             let c0 = cells[h] as usize;
             let c1 = cells[h + 1] as usize;
             for (id, m) in meta[c0..c1].iter().enumerate().map(|(o, m)| (c0 + o, m)) {
+                if !allowed(id) {
+                    continue;
+                }
                 let (cx, cy) = m.center();
                 let d2 = (cx - x) * (cx - x) + (cy - y) * (cy - y);
                 if d2 < best_d2 { best_d2 = d2; best_i = id; }

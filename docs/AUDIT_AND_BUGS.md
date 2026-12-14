@@ -170,3 +170,15 @@ Completed full adjudication across all `49` audited cells (`H0: 12, H1: 12, H2: 
     - `th = 0.12`: **P = `98.8%`** (`410/415`), R = `76.6%` *(lower bound)*
     - `th = 0.05`: **P = `97.5%`** (`437/448`), R = `81.7%` *(lower bound)*
   - **`0.5*(fg+ctx)` at `th = 0.12`:** P = `90.7%`, **R = `94.4%`**.
+
+### 4.3 Post-Seam-Patch UI & Overlap Fixes (Dec 14, 2026 — **FIXED & DEPLOYED**)
+1. **Zoom-out match disappearance (`08363e3`):** Crossing `2,500` viewport objects fell back to the global top-`5,000` session slice. Raised `EXACT_VIEWPORT_LIMIT` to `8,000`, `ColorAttr` Stage-1 scan to `10,000`, and session/heat cap to `25,000` (`4,588 -> 8,372` city-wide `"red car"` dots; zoomed-out Lot A keeps `28/30` TP in `32 ms`).
+2. **Carto `API KEY REQUIRED` watermark + white Vantaa tile borders (`ffda94a`, `web/v10`):** Replaced anonymous Carto Dark All with Esri `World_Dark_Gray_Base` (clamped to `z = 9..16`), moved `#bgcv` above `#aerialcv` with an exterior `clip('evenodd')` mask along `CONF.border` (erasing `21,880` white WMS overhang pixels cleanly), and added a concave-polygon edge-bbox guard in `isViewportInsideBorder()`.
+3. **Search bar `250` vs `827 in view` mismatch (`eb5321d`, `web/v11`):** Search bar was displaying `candidates.length` (`250`) instead of the true city-wide match total above `threshold`. Updated `syncTopBar()` and `renderDrawer()` to display `countTotalMatches()` (always `>= inView`, updating live on slider drag) and show `k/N` only when stepping with `Enter`/`▲ ▼`.
+4. **Double-indexed Helsinki 2026 + Vantaa 2023 `.cfobj` overlap strip (`0..750 m` north of `helsinki_border.json`):**
+   - **Root cause:** Original Helsinki 2026 indexing bled `0..750 m` north into Vantaa (and `pipeline/index.py` had `.buffer(200.0)` on `--border-json` vs unbuffered `--exclude-border-json`), stacking `~114k` Helsinki 2026 objects on top of Vantaa 2023 objects (`IoU > 0.55` dup rate `6.31–7.53%` vs `0.10%` baseline), leaving ghost car outlines on empty 2023 asphalt once `.cftil` was healed.
+   - **Fix:** Added `server/src/bin/clean_border_overlap.rs` training a whitened `PCA-1024` (`V_fg + V_ctx`) L2-regularized logistic regression classifier on pure Helsinki 2026 (`[-1400, -350] m`) vs pure Vantaa 2023 (`[+1100, +2400] m`):
+     - Held-out validation (`[-350, -150] m` vs `[+800, +1100] m`): **`98.64%`** balanced (`Hel-2026: 98.35%`, `Van-2023: 98.93%`).
+     - Live WMS verification on `60` overlap-strip cars: **`60/60 (100.0%)`** (`28/28` ghost 2026 cars dropped, `32/32` real 2023 cars kept, `0` FP, `0` FN).
+     - Overlap-strip `IoU > 0.55` duplicate rate collapsed from **`6.31–7.53%` → `0.00%`** (`-150..0 m` stragglers `0.37% → 0.09%`).
+   - Deployed `379 KB` 1-bit-per-object exclusion bitmask (`/opt/ctrl-f-helsinki/data/overlap_exclude.bin`) via `--exclude-mask` into `QueryEngine::in_border` (filtering `86,260` in-border overlap ghosts across Stage-1, exact viewport, hover, click-to-pick, and Audit Count), and removed the asymmetric `.buffer(200.0)` in `pipeline/index.py`.

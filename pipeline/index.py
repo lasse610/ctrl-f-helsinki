@@ -540,7 +540,7 @@ def main() -> None:
     to_gk = Transformer.from_crs("EPSG:4326", "EPSG:3879", always_xy=True)
     if a.border_json is not None and a.border_json.exists():
         bpts = [to_gk.transform(lon, lat) for lon, lat in json.loads(a.border_json.read_text(encoding="utf-8"))]
-        border_poly = Polygon(bpts).buffer(200.0)
+        border_poly = Polygon(bpts)
     if a.exclude_border_json is not None and a.exclude_border_json.exists():
         epts = [to_gk.transform(lon, lat) for lon, lat in json.loads(a.exclude_border_json.read_text(encoding="utf-8"))]
         excl_poly = Polygon(epts)

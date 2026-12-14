@@ -32,6 +32,7 @@ struct Config {
     thumbs: Option<PathBuf>,
     ui_html: PathBuf,
     border_json: PathBuf,
+    exclude_mask: Option<PathBuf>,
     query_cache: Option<PathBuf>,
     year: u32,
     host: String,
@@ -46,6 +47,7 @@ fn parse_args() -> Config {
     let mut thumbs = None;
     let mut ui_html = PathBuf::from("web/index.html");
     let mut border_json = PathBuf::from("specs/metro_5cm_border.json");
+    let mut exclude_mask = None;
     let mut query_cache = None;
     let mut year = 2026u32;
     let mut host = "127.0.0.1".to_string();
@@ -64,6 +66,7 @@ fn parse_args() -> Config {
             "--thumbs" => thumbs = Some(PathBuf::from(next(&mut i))),
             "--ui" => ui_html = PathBuf::from(next(&mut i)),
             "--border" => border_json = PathBuf::from(next(&mut i)),
+            "--exclude-mask" => exclude_mask = Some(PathBuf::from(next(&mut i))),
             "--query-cache" => query_cache = Some(PathBuf::from(next(&mut i))),
             "--year" => year = next(&mut i).parse().expect("bad --year"),
             "--host" => host = next(&mut i),
@@ -80,7 +83,7 @@ fn parse_args() -> Config {
         eprintln!("Usage: ctrl-f-server --cfobj <file.cfobj> --text <siglip2-text.cftxt> [--tiles <.cftil>] [--thumbs <.cfthm>] [--port 8765]");
         std::process::exit(1);
     }
-    Config { cfobj, text, tiles, thumbs, ui_html, border_json, query_cache, year, host, port }
+    Config { cfobj, text, tiles, thumbs, ui_html, border_json, exclude_mask, query_cache, year, host, port }
 }
 
 struct AppState {
@@ -137,7 +140,13 @@ fn main() {
 
     let border_raw = fs::read_to_string(&cfg.border_json).ok();
     let border_pts = border_raw.as_deref().map(wire::parse_border_json);
-    let engine = QueryEngine::new(db, cfg.year, text, pool, border_pts.as_deref());
+    let mut engine = QueryEngine::new(db, cfg.year, text, pool, border_pts.as_deref());
+    if let Some(mask_path) = &cfg.exclude_mask {
+        let n_ex = engine.apply_exclude_mask(mask_path);
+        if n_ex > 0 {
+            println!("Applied exclude mask {} (filtered {} overlap objects)", mask_path.display(), n_ex);
+        }
+    }
     if let Some(qc_path) = &cfg.query_cache {
         let n_q = engine.load_query_cache(qc_path);
         if n_q > 0 { println!("Loaded {n_q} cached query vectors from {} (0 ms lookup)", qc_path.display()); }
