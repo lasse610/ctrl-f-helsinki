@@ -28,6 +28,11 @@ pub const GRID_N: usize = 256;
 pub const POLY_PTS: usize = 16;
 pub const NUM_STRATA: usize = 4;
 pub const RESERVOIR_CAP: usize = 256;
+/// Ridge regularization for PCA-512 foreground whitening (`v_fg[d] / sqrt(eig_fg[d] + WHITEN_RIDGE)`).
+/// Production `metro-5cm-v3.cfobj` has `eig_fg[0] = 0.0394`, `eig_fg[15] = 0.0020`, `eig_fg[511] = 1e-5`.
+/// At `0.002` (`15/512` eigenvalues above ridge, `4.54x` scale ratio), dominant class/lighting axes are
+/// properly suppressed without amplifying tail noise (`+0.059 AP` and `+26 pt P@0.5` on 300 red-car trials).
+pub const WHITEN_RIDGE: f32 = 0.002;
 
 /// Exact population counts + provably uniform without-replacement reservoir samples
 /// collected in a single pass during Stage-1 SIMD scan (zero extra RAM/NVMe reads).
@@ -422,6 +427,68 @@ impl CfObj {
         Stage1ScanResult { ids, strata }
     }
 
+    /// Exact full-index Stage-1 SQ4-PCA256 threshold scan (zero top-K truncation).
+    /// Returns every eligible `(id, prob)` whose calibrated Stage-1 probability is `>= min_prob`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage1_sq4_above_prob(
+        &self,
+        pool: &ThreadPool,
+        use_ctx: bool,
+        q_pca: &[f32; PCA_DIMS],
+        dot_scale: f32,
+        dot_bias: f32,
+        min_prob: f32,
+        filter: &Stage1Filter<'_>,
+    ) -> Vec<(u32, f32)> {
+        let codes = if use_ctx { self.ctx_sq4() } else { self.fg_sq4() };
+        let scales = if use_ctx { self.ctx_s_hot() } else { self.fg_s_hot() };
+        let meta = self.meta();
+        let n = codes.len();
+        if n == 0 || dot_scale <= 1e-12 {
+            return Vec::new();
+        }
+        let q_max = q_pca[..SQ4_DIMS].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        if q_max < 1e-12 {
+            return Vec::new();
+        }
+        let q_scale = q_max / 127.0;
+        let inv_q = 1.0 / q_scale;
+        let mut q_i8 = [0i8; SQ4_DIMS];
+        for (dst, &val) in q_i8.iter_mut().zip(&q_pca[..SQ4_DIMS]) {
+            *dst = (val * inv_q).round().clamp(-127.0, 127.0) as i8;
+        }
+        let sq4q = Sq4Query::new(&q_i8);
+        let score_a = dot_scale * q_scale;
+        let p_clamped = min_prob.clamp(1e-6, 1.0 - 1e-6);
+        let raw_cut = ((p_clamped / (1.0 - p_clamped)).ln() - dot_bias) / score_a;
+
+        let nt = pool.num_threads();
+        let chunk = n.div_ceil(nt);
+        let out: Mutex<Vec<(u32, f32)>> = Mutex::new(Vec::new());
+        pool.run_workers(|tid, _nt| {
+            let start = tid * chunk;
+            let end = (start + chunk).min(n);
+            if start >= end { return; }
+            let mut local = Vec::new();
+            for (idx, (packed, &scale)) in codes[start..end].iter().zip(&scales[start..end]).enumerate() {
+                let dot = dot_sq4_256_fast(packed, &sq4q);
+                let sc = (dot as f32) * scale;
+                if sc >= raw_cut {
+                    let id = (start + idx) as u32;
+                    if filter.allows(id, meta) {
+                        let logit = score_a * sc + dot_bias;
+                        let prob = 1.0 / (1.0 + (-logit.clamp(-20.0, 20.0)).exp());
+                        local.push((id, prob));
+                    }
+                }
+            }
+            if !local.is_empty() {
+                out.lock().unwrap().extend(local);
+            }
+        });
+        out.into_inner().unwrap()
+    }
+
     /// Stage 2 dual-view rerank (`fg` + `ctx` in ONE pass!).
     /// Dispatches `QD = 32` parallel `pread`s over interleaved `1,032 B` `PcaRecord`s so cold NVMe
     /// reads run at ~80,000 IOPS (~30x faster than sync mmap) while warm OS-cached reads stay ~1 ms.
@@ -508,14 +575,14 @@ impl CfObj {
         (out_f, out_c)
     }
 
-    /// Whitened, L2-normalized `PCA-512` foreground vector (`v_fg[d] / sqrt(eig_fg[d] + 0.025)`).
+    /// Whitened, L2-normalized `PCA-512` foreground vector (`v_fg[d] / sqrt(eig_fg[d] + WHITEN_RIDGE)`).
     pub fn whitened_fg_unit(&self, id: usize) -> [f32; PCA_DIMS] {
         let rec = &self.pca_records()[id];
         let eig = self.eig_fg();
         let mut out = [0.0f32; PCA_DIMS];
         let mut norm2 = 0.0f32;
         for d in 0..PCA_DIMS {
-            let v = (rec.fg_q[d] as f32) / (eig[d] + 0.025).sqrt();
+            let v = (rec.fg_q[d] as f32) / (eig[d] + WHITEN_RIDGE).sqrt();
             out[d] = v;
             norm2 += v * v;
         }
@@ -541,7 +608,7 @@ impl CfObj {
         let mut inv_eig = [0.0f32; PCA_DIMS];
         let mut w_eff = [0.0f32; PCA_DIMS];
         for d in 0..PCA_DIMS {
-            let ie = 1.0 / (eig[d] + 0.025);
+            let ie = 1.0 / (eig[d] + WHITEN_RIDGE);
             inv_eig[d] = ie;
             w_eff[d] = w[d] * ie.sqrt();
         }
@@ -1107,24 +1174,29 @@ fn dot_sq4_256_scalar(packed: &[u8; SQ4_DIMS / 2], q_i8: &[i8; SQ4_DIMS]) -> i32
 }
 
 #[inline(always)]
-fn dot_sq4_256(packed: &[u8; SQ4_DIMS / 2], q_i8: &[i8; SQ4_DIMS]) -> i32 {
+fn dot_sq4_256_fast(packed: &[u8; SQ4_DIMS / 2], q: &Sq4Query) -> i32 {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return unsafe { dot_sq4_256_neon(packed, q_i8) };
+            return unsafe { dot_sq4_256_neon(packed, &q.q_i8) };
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let q = Sq4Query::new(q_i8);
         if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
-            return unsafe { dot_sq4_256_avx512bw(packed, &q) };
+            return unsafe { dot_sq4_256_avx512bw(packed, q) };
         }
         if std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe { dot_sq4_256_avx2(packed, &q) };
+            return unsafe { dot_sq4_256_avx2(packed, q) };
         }
     }
-    dot_sq4_256_scalar(packed, q_i8)
+    dot_sq4_256_scalar(packed, &q.q_i8)
+}
+
+#[inline(always)]
+fn dot_sq4_256(packed: &[u8; SQ4_DIMS / 2], q_i8: &[i8; SQ4_DIMS]) -> i32 {
+    let q = Sq4Query::new(q_i8);
+    dot_sq4_256_fast(packed, &q)
 }
 
 #[cfg(target_arch = "aarch64")]

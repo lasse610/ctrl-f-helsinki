@@ -186,7 +186,13 @@ pub fn serialize_count_init(ci: &CountInitResponse) -> String {
     let mut jb = JsonBuf::with_capacity(4096);
     jb.raw("{\"sid\":"); jb.str(&ci.sid);
     jb.raw(",\"query\":"); jb.str(&ci.query);
-    let _ = write!(jb.0, ",\"n_objects\":{},\"strata\":[", ci.n_objects);
+    let _ = write!(
+        jb.0,
+        ",\"n_objects\":{},\"pool_total\":{},\"is_prob\":{},\"pool_kind\":",
+        ci.n_objects, ci.pool_total, ci.is_prob
+    );
+    jb.str(&ci.pool_kind);
+    jb.raw(",\"strata\":[");
     for (i, s) in ci.strata.iter().enumerate() {
         if i > 0 { jb.raw(","); }
         jb.raw("{\"name\":"); jb.str(&s.name);

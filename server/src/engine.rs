@@ -8,7 +8,7 @@
 //!     and `SpatialGrid` joins live here behind a small interface; Neyman-stratified counting
 //!     lives in `count.rs` and HTTP wire encoding lives in `wire.rs`.
 
-use crate::cfobj::{CfObj, FULL_DIMS, PCA_DIMS, Stage1Calib, Stage1Filter, Stage1Strata};
+use crate::cfobj::{CfObj, FULL_DIMS, PCA_DIMS, Stage1Calib, Stage1Filter, Stage1Strata, WHITEN_RIDGE};
 use crate::cftxt::Siglip2Text;
 use crate::count::{CountDrawResponse, CountInitResponse, CountStore, XorShift64};
 use crate::geo::{SpatialGrid, Tm35Affine, point_in_poly_f64, tm35_to_wgs84, wgs84_to_tm35};
@@ -104,6 +104,19 @@ struct LinearClf {
     neg_set: HashSet<u32>,
 }
 
+/// Reusable Whitened-QE prototype & two-point logit calibration persisted on `QueryScorer::Text`
+/// so zoomed-in `/view_matches` scores stay bit-for-bit consistent across the 2,500-object zoom boundary.
+#[derive(Clone)]
+struct QeParams {
+    wf_p: [f32; PCA_DIMS],
+    wc_p: [f32; PCA_DIMS],
+    qe_ctx_w: f32,
+    l_lo: f32,
+    z_lo: f32,
+    slope: f32,
+    aux_weight: f32,
+}
+
 /// Reusable exact Stage-2 scorer stored in `QuerySession` so zoomed-in `/view_matches`
 /// scores every object in the viewport directly via Hilbert cells (zero global top-5,000 dropouts).
 #[derive(Clone)]
@@ -115,6 +128,7 @@ enum QueryScorer {
         bc: f32,
         w_ctx: f32,
         is_prob: bool,
+        qe: Option<Box<QeParams>>,
         clf: Option<LinearClf>,
     },
     Visual {
@@ -131,9 +145,9 @@ impl QueryScorer {
             return Vec::new();
         }
         match self {
-            QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, clf } => {
+            QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, qe, clf } => {
                 let (cf, cc) = db.stage2_rerank_dual(pool, ids, qf_p, *bf, qc_p, *bc);
-                let base_sc = if *is_prob {
+                let mut base_sc = if *is_prob {
                     let ls = db.hdr.logit_scale;
                     let lb = db.hdr.logit_bias;
                     let pf: Vec<f32> = cf.iter().map(|&c| sigmoid(ls * c + lb)).collect();
@@ -144,6 +158,12 @@ impl QueryScorer {
                     let sd_c = pca_proj_std(qc_p, db.eig_ctx());
                     cf.iter().zip(&cc).map(|(&a, &b)| 0.65 * (a / sd_f) + 0.35 * (b / sd_c)).collect()
                 };
+                if *is_prob {
+                    if let Some(q) = qe {
+                        let z_vis = city_z_mmap(db, pool, ids, &q.wf_p, &q.wc_p, q.qe_ctx_w);
+                        base_sc = apply_qe_blend(&base_sc, &z_vis, q);
+                    }
+                }
                 match clf {
                     None => base_sc,
                     Some(c) => {
@@ -433,7 +453,7 @@ impl QueryEngine {
             hits.sort_by(|a, b| b.1.total_cmp(&a.1));
             let ord_ids: Vec<u32> = hits.iter().map(|&(id, _)| id).collect();
             let ord_sc: Vec<f32> = hits.iter().map(|&(_, s)| s).collect();
-            let (kept_ids, kept_sc) = dedup_spatial(&self.db, &ord_ids, &ord_sc, 350, is_prob, 0.0);
+            let (kept_ids, kept_sc) = dedup_spatial(&self.db, &ord_ids, &ord_sc, 1_200, is_prob, 0.0);
             return kept_ids
                 .into_iter()
                 .zip(kept_sc)
@@ -467,7 +487,7 @@ impl QueryEngine {
             let b = meta[id as usize].bbox_tm35;
             if b[2] >= xmin && b[0] <= xmax && b[3] >= ymin && b[1] <= ymax {
                 out.push(pack_item(&self.db, id as usize, sc, if sess.is_prob { Some(sc) } else { None }));
-                if out.len() >= 350 {
+                if out.len() >= 1_000 {
                     break;
                 }
             }
@@ -625,12 +645,7 @@ impl QueryEngine {
     }
 
     fn city_z(&self, db: &CfObj, cand: &[u32], w_fg: &[f32; PCA_DIMS], w_ctx: &[f32; PCA_DIMS], ctx_w: f32) -> Vec<f32> {
-        // Candidates were just faulted into OS page cache by Stage 2 -> read directly via mmap (zero syscalls!).
-        let (sf, sc) = db.stage2_rerank_dual_mmap(&self.pool, cand, w_fg, 0.0, w_ctx, 0.0);
-        let sd_f = pca_proj_std(w_fg, db.eig_fg());
-        let sd_c = pca_proj_std(w_ctx, db.eig_ctx());
-        let fg_w = 1.0 - ctx_w;
-        sf.iter().zip(&sc).map(|(&a, &b)| fg_w * (a / sd_f) + ctx_w * (b / sd_c)).collect()
+        city_z_mmap(db, &self.pool, cand, w_fg, w_ctx, ctx_w)
     }
 
     fn text_probs_on(&self, db: &CfObj, cand: &[u32], tv: &[f32; FULL_DIMS], w_ctx_opt: Option<f32>) -> (Vec<f32>, f32) {
@@ -653,7 +668,7 @@ impl QueryEngine {
         cf: &[f32],
         cc: &[f32],
         use_qe: bool,
-    ) -> (Vec<f32>, f32, String) {
+    ) -> (Vec<f32>, f32, String, Option<Box<QeParams>>) {
         let ls = db.hdr.logit_scale;
         let lb = db.hdr.logit_bias;
         let pf: Vec<f32> = cf.iter().map(|&c| sigmoid(ls * c + lb)).collect();
@@ -662,7 +677,7 @@ impl QueryEngine {
         let sc0 = fuse_fg_ctx(&pf, &pc, w_ctx);
         let mode = if w_ctx >= 0.20 { format!("text (ctx-w={w_ctx:.2})") } else { "text".into() };
         if !use_qe || cand.is_empty() {
-            return (sc0, w_ctx, mode);
+            return (sc0, w_ctx, mode, None);
         }
 
         // Spatial-diverse Whitened-QE seed selection (up to 20 seeds >= 0.45, >= 15 m apart)
@@ -684,7 +699,7 @@ impl QueryEngine {
             }
         }
         if seeds.len() < 5 {
-            return (sc0, w_ctx, mode);
+            return (sc0, w_ctx, mode, None);
         }
 
         let w_sum: f32 = seeds.iter().map(|&(_, w)| w).sum::<f32>() + 1e-12;
@@ -711,13 +726,27 @@ impl QueryEngine {
         // Rerank the existing Stage-1 candidate pool directly (98.3% Top-50 parity, zero 2nd Stage-1/SSD wave!).
         let qe_ctx_w = (0.15 + 0.75 * w_ctx).clamp(0.15, 0.90);
         let z_vis = self.city_z(db, cand, &wf_p, &wc_p, qe_ctx_w);
-        let probs = calibrate_blend_to_probs(&sc0, &z_vis, 0.28);
-        (probs, w_ctx, format!("{mode}+QE"))
+        let (probs, l_lo, z_lo, slope) = calibrate_blend_to_probs(&sc0, &z_vis, 0.28);
+        let qe_params = Box::new(QeParams {
+            wf_p,
+            wc_p,
+            qe_ctx_w,
+            l_lo,
+            z_lo,
+            slope,
+            aux_weight: 0.28,
+        });
+        (probs, w_ctx, format!("{mode}+QE"), Some(qe_params))
     }
 
     /// Collect up to ~72 unlabeled background vectors (scale-matched local spatial neighbors around
     /// `pos_ids` + city-wide strided objects) excluding anything too similar to `pos_vecs` (`dot >= 0.72`).
-    /// Gives semi-supervised logistic regression hard negatives from the same lot/lighting + global clutter.
+    ///
+    /// Dense-class guard: when explicit `-No` examples exist, measures what fraction of local spatial
+    /// neighbors sit closer to the `+Yes` centroid than the `-No` centroid (`frac_pos_like`). On dense
+    /// local classes (e.g. white cars = 77% of a lot, `frac_pos_like > 0.50`), drops positive-leaning
+    /// local neighbors and scales down `w_bg` so unlabelled true positives cannot poison recall, while
+    /// keeping rare classes (`frac_pos_like <= 0.50`) strictly protected by full local hard negatives.
     fn collect_background_vecs(
         &self,
         db: &CfObj,
@@ -725,7 +754,8 @@ impl QueryEngine {
         pos_set: &HashSet<u32>,
         neg_set: &HashSet<u32>,
         pos_vecs: &[[f32; PCA_DIMS]],
-    ) -> Vec<[f32; PCA_DIMS]> {
+        neg_vecs: &[[f32; PCA_DIMS]],
+    ) -> (Vec<[f32; PCA_DIMS]>, f32) {
         let meta = db.meta();
         let mut areas: Vec<f32> = pos_u32.iter().map(|&id| meta[id as usize].area_m2).collect();
         areas.sort_by(|a, b| a.total_cmp(b));
@@ -733,7 +763,8 @@ impl QueryEngine {
         let lo_a = 0.50 * med_a;
         let hi_a = 2.0 * med_a;
 
-        let mut cand_ids: Vec<u32> = Vec::with_capacity(96);
+        let mut local_ids: Vec<u32> = Vec::with_capacity(48);
+        let mut global_ids: Vec<u32> = Vec::with_capacity(24);
         let mut seen: HashSet<u32> = HashSet::with_capacity(128);
         // 1. Scale-matched local spatial neighbors (+/- 45 m around up to 6 spread-out positives)
         let n_anc = pos_u32.len().min(6);
@@ -756,7 +787,7 @@ impl QueryEngine {
             let take = n_local.min(48);
             let stride = (n_local / take).max(1);
             for oid in local_pool.into_iter().step_by(stride).take(48) {
-                cand_ids.push(oid);
+                local_ids.push(oid);
             }
         }
         // 2. City-wide strided background across all scales (rejects red roofs, brick, trees, water)
@@ -769,27 +800,76 @@ impl QueryEngine {
             while idx < n && got < take_global {
                 let oid = idx as u32;
                 if !pos_set.contains(&oid) && !neg_set.contains(&oid) && self.is_in_border(idx) && seen.insert(oid) {
-                    cand_ids.push(oid);
+                    global_ids.push(oid);
                     got += 1;
                 }
                 idx += g_step;
             }
         }
-        if cand_ids.is_empty() {
-            return Vec::new();
+        if local_ids.is_empty() && global_ids.is_empty() {
+            return (Vec::new(), 1.0);
         }
+        let mut all_ids = Vec::with_capacity(local_ids.len() + global_ids.len());
+        all_ids.extend_from_slice(&local_ids);
+        all_ids.extend_from_slice(&global_ids);
         // Fault all background PcaRecords in parallel before reading via mmap.
         let zero = [0.0f32; PCA_DIMS];
-        let _ = db.stage2_rerank_dual(&self.pool, &cand_ids, &zero, 0.0, &zero, 0.0);
-        let mut out = Vec::with_capacity(cand_ids.len());
-        for oid in cand_ids {
-            let v = db.whitened_fg_unit(oid as usize);
-            let too_close = pos_vecs.iter().any(|pv| dot_512(&v, pv) >= 0.72);
-            if !too_close {
+        let _ = db.stage2_rerank_dual(&self.pool, &all_ids, &zero, 0.0, &zero, 0.0);
+
+        let mut out = Vec::with_capacity(all_ids.len());
+        let mut bg_weight_scale = 1.0f32;
+        if !local_ids.is_empty() {
+            let local_vecs: Vec<[f32; PCA_DIMS]> = local_ids
+                .iter()
+                .map(|&oid| db.whitened_fg_unit(oid as usize))
+                .collect();
+            let centroid_pair = if !pos_vecs.is_empty() && !neg_vecs.is_empty() {
+                let mut mp = [0.0f32; PCA_DIMS];
+                let mut mn = [0.0f32; PCA_DIMS];
+                for v in pos_vecs { for d in 0..PCA_DIMS { mp[d] += v[d]; } }
+                for v in neg_vecs { for d in 0..PCA_DIMS { mn[d] += v[d]; } }
+                l2_normalize_512(&mut mp);
+                l2_normalize_512(&mut mn);
+                Some((mp, mn))
+            } else {
+                None
+            };
+            let dense_local = if let Some((ref mp, ref mn)) = centroid_pair {
+                let n_pos_like = local_vecs
+                    .iter()
+                    .filter(|v| dot_512(v, mp) >= dot_512(v, mn))
+                    .count();
+                let frac = n_pos_like as f32 / local_vecs.len() as f32;
+                if frac > 0.50 {
+                    bg_weight_scale = (1.0 - 1.5 * (frac - 0.45)).clamp(0.20, 1.0);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            for v in local_vecs {
+                if pos_vecs.iter().any(|pv| dot_512(&v, pv) >= 0.72) {
+                    continue;
+                }
+                if dense_local {
+                    if let Some((ref mp, ref mn)) = centroid_pair {
+                        if dot_512(&v, mp) >= dot_512(&v, mn) {
+                            continue;
+                        }
+                    }
+                }
                 out.push(v);
             }
         }
-        out
+        for oid in global_ids {
+            let v = db.whitened_fg_unit(oid as usize);
+            if !pos_vecs.iter().any(|pv| dot_512(&v, pv) >= 0.72) {
+                out.push(v);
+            }
+        }
+        (out, bg_weight_scale)
     }
 
     fn score_single_text(
@@ -808,14 +888,14 @@ impl QueryEngine {
         if is_contrastive {
             let z = self.city_z(db, &cand, &qf_p, &qc_p, 0.35);
             let s1 = fg_s1.filter(|s| s.total() > want);
-            let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx: 0.35, is_prob: false, clf: None };
+            let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx: 0.35, is_prob: false, qe: None, clf: None };
             return SingleTextResult { ids: cand, scores: z, is_prob: false, mode: "algebra".into(), w_ctx: 0.35, s1_strata: s1, scorer };
         }
-        let (probs, w_ctx, mode) = self.finalize_text_stage2(db, &cand, &cf, &cc, use_qe);
+        let (probs, w_ctx, mode, qe) = self.finalize_text_stage2(db, &cand, &cf, &cc, use_qe);
         // Only activate uncapped Stage-1 streaming strata when the query actually overflowed the Stage-1 top-K cap;
         // rare/medium queries keep exact Stage-2 spatially-deduplicated strata.
         let s1 = (if w_ctx >= 0.50 { ctx_s1 } else { fg_s1 }).filter(|s| s.total() > want);
-        let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob: true, clf: None };
+        let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob: true, qe, clf: None };
         SingleTextResult { ids: cand, scores: probs, is_prob: true, mode, w_ctx, s1_strata: s1, scorer }
     }
 
@@ -955,8 +1035,8 @@ impl QueryEngine {
             let eig_f = db.eig_fg();
             let eig_c = db.eig_ctx();
             for d in 0..PCA_DIMS {
-                wf[d] /= eig_f[d] + 0.025;
-                wc[d] /= eig_c[d] + 0.025;
+                wf[d] /= eig_f[d] + 0.015;
+                wc[d] /= eig_c[d] + 0.015;
             }
             l2_normalize_512(&mut wf);
             l2_normalize_512(&mut wc);
@@ -966,9 +1046,9 @@ impl QueryEngine {
             let clf_opt = if !pos_u32.is_empty() && !neg_u32.is_empty() {
                 let pos_vecs: Vec<[f32; PCA_DIMS]> = pos_u32.iter().map(|&id| db.whitened_fg_unit(id as usize)).collect();
                 let neg_vecs: Vec<[f32; PCA_DIMS]> = neg_u32.iter().map(|&id| db.whitened_fg_unit(id as usize)).collect();
-                let bg_vecs = self.collect_background_vecs(db, &pos_u32, &pos_set, &neg_set, &pos_vecs);
+                let (bg_vecs, bg_scale) = self.collect_background_vecs(db, &pos_u32, &pos_set, &neg_set, &pos_vecs, &neg_vecs);
                 let reg = adaptive_logreg_reg(pos_vecs.len());
-                let (w_sep, b_sep) = fit_semi_logreg(&pos_vecs, &neg_vecs, &bg_vecs, reg, 2.0, 3.0);
+                let (w_sep, b_sep) = fit_semi_logreg(&pos_vecs, &neg_vecs, &bg_vecs, reg, 2.0, 3.0 * bg_scale);
                 Some(LinearClf { w: w_sep, b: b_sep, subtractive_only: false, pos_set: pos_set.clone(), neg_set: neg_set.clone() })
             } else {
                 None
@@ -977,9 +1057,9 @@ impl QueryEngine {
             let (r_fg, r_ctx, is_prob) = if let Some(c) = &clf_opt {
                 let fb_ids: Vec<usize> = req.pos_ids.iter().chain(&req.neg_ids).copied().collect();
                 let r_typ = typical_whitened_fg_norm(db, &fb_ids);
-                // Mirror `sigmoid(z_fg - 2.0)^0.35 * sigmoid(clf)` in Stage-1 so city-wide recall & strata align!
+                // Mirror `sigmoid(1.5 * (z_fg - 2.5)) * sigmoid(clf)` in Stage-1 so non-matching objects stay gated!
                 let (wf_scan, b_scan) = combine_linear_with_whitened(
-                    &wf, 0.25 / sd_f, -0.50, &c.w, 1.0, c.b, r_typ, eig_f,
+                    &wf, 0.60 / sd_f, -1.50, &c.w, 1.0, c.b, r_typ, eig_f,
                 );
                 let calib = Stage1Calib::prob(1.0, b_scan);
                 let fg = db.stage1_sq4_scan(&self.pool, false, &wf_scan, want, &v_filter, Some(&calib));
@@ -1033,15 +1113,15 @@ impl QueryEngine {
             let (cand, sc, s1_strata, scorer) = match (!pos_vecs.is_empty(), !neg_vecs.is_empty()) {
                 (true, _) => {
                     // +Yes (with or without explicit -No): semi-supervised whitened V_fg classifier!
-                    let bg_vecs = self.collect_background_vecs(db, &pos_u32, &pos_set, &neg_set, &pos_vecs);
+                    let (bg_vecs, bg_scale) = self.collect_background_vecs(db, &pos_u32, &pos_set, &neg_set, &pos_vecs, &neg_vecs);
                     let reg = adaptive_logreg_reg(pos_vecs.len());
-                    let (w_neg, w_bg) = if neg_vecs.is_empty() { (0.0, 5.0) } else { (2.0, 3.0) };
+                    let (w_neg, w_bg) = if neg_vecs.is_empty() { (0.0, 5.0) } else { (2.0, 3.0 * bg_scale) };
                     let (w, b) = fit_semi_logreg(&pos_vecs, &neg_vecs, &bg_vecs, reg, w_neg, w_bg);
                     let fb_ids: Vec<usize> = req.pos_ids.iter().chain(&req.neg_ids).copied().collect();
                     let r_typ = typical_whitened_fg_norm(db, &fb_ids);
-                    // Balance Stage-1 linear scan to match `P_base^0.35 * P_clf` so the classifier
-                    // isn't drowned out by generic `"car"` text logits (`ls = 108`).
-                    let s1_base_w = if is_prob { 0.22 } else { 0.65 };
+                    // Balance Stage-1 linear scan to match `P_base^0.35 * P_clf` so off-class objects
+                    // (`logit_base = -7, d = +2`) stay rejected at Stage 1 instead of crowding out true matches.
+                    let s1_base_w = if is_prob { 0.40 } else { 0.65 };
                     let s1_clf_w = if is_prob { 1.0 } else { 0.5 };
                     let (q_comb, b_comb) = combine_linear_with_whitened(
                         &qf_p,
@@ -1074,7 +1154,7 @@ impl QueryEngine {
                     let clf = LinearClf { w, b, subtractive_only: false, pos_set: pos_set.clone(), neg_set: neg_set.clone() };
                     let delta = db.whitened_fg_linear(&self.pool, &cand, &clf.w, clf.b);
                     let sc = apply_text_clf(&cand, &base_sc, &delta, is_prob, &clf);
-                    let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, clf: Some(clf) };
+                    let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, qe: None, clf: Some(clf) };
                     (cand, sc, r_fg.strata.filter(|s| s.total() > want), scorer)
                 }
                 (false, true) => {
@@ -1098,7 +1178,7 @@ impl QueryEngine {
                         }
                     }
                     if auto_pos.is_empty() {
-                        let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, clf: None };
+                        let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, qe: None, clf: None };
                         (cand, base_sc, init_s1, scorer)
                     } else {
                         let (w, b) = fit_semi_logreg(&auto_pos, &neg_vecs, &[], 0.02, 1.5, 0.0);
@@ -1126,7 +1206,7 @@ impl QueryEngine {
                         let clf = LinearClf { w, b, subtractive_only: true, pos_set: pos_set.clone(), neg_set: neg_set.clone() };
                         let delta = db.whitened_fg_linear(&self.pool, &cand, &clf.w, clf.b);
                         let sc = apply_text_clf(&cand, &base_sc, &delta, is_prob, &clf);
-                        let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, clf: Some(clf) };
+                        let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, qe: None, clf: Some(clf) };
                         (cand, sc, r_fg.strata.filter(|s| s.total() > want), scorer)
                     }
                 }
@@ -1307,7 +1387,7 @@ fn apply_text_clf(ids: &[u32], base_sc: &[f32], delta: &[f32], is_prob: bool, cl
                 out.push(sigmoid((p / (1.0 - p)).ln() + d));
             } else {
                 let p_base = base_sc[k].clamp(1e-6, 1.0);
-                out.push(p_base.powf(0.25) * sigmoid(d));
+                out.push(p_base.powf(0.35) * sigmoid(d));
             }
         } else {
             out.push(base_sc[k] + 0.5 * d);
@@ -1317,7 +1397,8 @@ fn apply_text_clf(ids: &[u32], base_sc: &[f32], delta: &[f32], is_prob: bool, cl
 }
 
 /// Apply whitened `V_fg` classifier to pure visual search (`+Yes` + `-No`):
-/// gates `sigmoid(delta)` by foreground centroid z-score `sigmoid(z_fg - 2.0)^0.35` (zero `V_ctx` bleed).
+/// gates `sigmoid(delta)` by foreground centroid z-score `sigmoid(1.5 * (z_fg - 2.5))`
+/// (`0.023` at `z=0`, `0.001` at `z=-2`, `0.905` at `z=4`; zero `V_ctx` bleed).
 fn apply_visual_clf(ids: &[u32], z_fg: &[f32], delta: &[f32], clf: &LinearClf) -> Vec<f32> {
     let mut out = Vec::with_capacity(ids.len());
     for k in 0..ids.len() {
@@ -1330,7 +1411,7 @@ fn apply_visual_clf(ids: &[u32], z_fg: &[f32], delta: &[f32], clf: &LinearClf) -
             out.push(0.995);
             continue;
         }
-        let gate = sigmoid(z_fg[k] - 2.0).powf(0.35);
+        let gate = sigmoid(1.5 * (z_fg[k] - 2.5));
         out.push(gate * sigmoid(delta[k]));
     }
     out
@@ -1419,10 +1500,40 @@ fn fuse_fg_ctx(pf: &[f32], pc: &[f32], w_ctx: f32) -> Vec<f32> {
     }).collect()
 }
 
+fn city_z_mmap(
+    db: &CfObj,
+    pool: &ThreadPool,
+    cand: &[u32],
+    w_fg: &[f32; PCA_DIMS],
+    w_ctx: &[f32; PCA_DIMS],
+    ctx_w: f32,
+) -> Vec<f32> {
+    // Candidates are already faulted into OS page cache by Stage 2 -> read directly via mmap (zero syscalls!).
+    let (sf, sc) = db.stage2_rerank_dual_mmap(pool, cand, w_fg, 0.0, w_ctx, 0.0);
+    let sd_f = pca_proj_std(w_fg, db.eig_fg());
+    let sd_c = pca_proj_std(w_ctx, db.eig_ctx());
+    let fg_w = 1.0 - ctx_w;
+    sf.iter().zip(&sc).map(|(&a, &b)| fg_w * (a / sd_f) + ctx_w * (b / sd_c)).collect()
+}
+
+fn apply_qe_blend(base_probs: &[f32], z_aux: &[f32], qe: &QeParams) -> Vec<f32> {
+    base_probs
+        .iter()
+        .zip(z_aux)
+        .map(|(&p, &z)| {
+            let pc = p.clamp(1e-5, 1.0 - 1e-5);
+            let l0 = (pc / (1.0 - pc)).ln();
+            let aux_l = qe.l_lo + (z - qe.z_lo) * qe.slope;
+            sigmoid((1.0 - qe.aux_weight) * l0 + qe.aux_weight * aux_l)
+        })
+        .collect()
+}
+
 /// Two-point quantile logit calibration anchoring both top-200 mean and pool median to SigLIP 2 logits.
-fn calibrate_blend_to_probs(base_probs: &[f32], z_aux: &[f32], aux_weight: f32) -> Vec<f32> {
+/// Returns `(blended_probs, l_lo, z_lo, slope)` so `QueryScorer::Text` can reproduce exact QE scores on viewports.
+fn calibrate_blend_to_probs(base_probs: &[f32], z_aux: &[f32], aux_weight: f32) -> (Vec<f32>, f32, f32, f32) {
     let n = base_probs.len();
-    if n == 0 { return Vec::new(); }
+    if n == 0 { return (Vec::new(), 0.0, 0.0, 1.0); }
     let logits: Vec<f32> = base_probs.iter().map(|&p| {
         let pc = p.clamp(1e-5, 1.0 - 1e-5);
         (pc / (1.0 - pc)).ln()
@@ -1435,10 +1546,11 @@ fn calibrate_blend_to_probs(base_probs: &[f32], z_aux: &[f32], aux_weight: f32) 
     let l_lo = median_f32(&logits);
     let z_lo = median_f32(z_aux);
     let slope = ((l_hi - l_lo) / (z_hi - z_lo).max(1.0)).clamp(0.4, 3.5);
-    logits.iter().zip(z_aux).map(|(&l0, &z)| {
+    let probs = logits.iter().zip(z_aux).map(|(&l0, &z)| {
         let aux_l = l_lo + (z - z_lo) * slope;
         sigmoid((1.0 - aux_weight) * l0 + aux_weight * aux_l)
-    }).collect()
+    }).collect();
+    (probs, l_lo, z_lo, slope)
 }
 
 fn median_f32(xs: &[f32]) -> f32 {
@@ -1449,7 +1561,7 @@ fn median_f32(xs: &[f32]) -> f32 {
 
 /// Spatial-grid deduplication over score-sorted objects (~1-2 ms).
 fn dedup_spatial(db: &CfObj, ord_ids: &[u32], ord_sc: &[f32], max_keep: usize, is_prob: bool, min_dist: f32) -> (Vec<u32>, Vec<f32>) {
-    let n = ord_ids.len().min(max_keep * 2);
+    let n = ord_ids.len().min(max_keep.saturating_mul(3));
     if n == 0 { return (Vec::new(), Vec::new()); }
     let meta = db.meta();
     // Tight 25 m grid cells (or min_dist when spacing rare hits) -> checks ~3 neighbors instead of ~900!
@@ -1592,9 +1704,10 @@ fn pca_proj_std(w: &[f32; PCA_DIMS], eig: &[f32]) -> f32 {
 /// so whitened unit-vector classifiers `(w, b)` map cleanly into linear `v_fg` Stage-1 dot products.
 fn typical_whitened_fg_norm(db: &CfObj, sample_ids: &[usize]) -> f32 {
     let eig = db.eig_fg();
+    let ridge = WHITEN_RIDGE as f64;
     let r_global = eig
         .iter()
-        .map(|&e| (e as f64) / ((e as f64) + 0.025))
+        .map(|&e| (e as f64) / ((e as f64) + ridge))
         .sum::<f64>()
         .sqrt() as f32;
     let mut sum = 0.0f32;
@@ -1605,7 +1718,7 @@ fn typical_whitened_fg_norm(db: &CfObj, sample_ids: &[usize]) -> f32 {
             let n2: f32 = v
                 .iter()
                 .zip(eig)
-                .map(|(&vi, &ei)| vi * vi / (ei + 0.025))
+                .map(|(&vi, &ei)| vi * vi / (ei + WHITEN_RIDGE))
                 .sum();
             sum += n2.sqrt();
             cnt += 1;
@@ -1634,7 +1747,7 @@ fn combine_linear_with_whitened(
     let mut out = [0.0f32; PCA_DIMS];
     let inv_r = w_mult / r_typ.max(1e-6);
     for d in 0..PCA_DIMS {
-        out[d] = base_scale * q_base[d] + (w_white[d] * inv_r) / (eig_fg[d] + 0.025).sqrt();
+        out[d] = base_scale * q_base[d] + (w_white[d] * inv_r) / (eig_fg[d] + WHITEN_RIDGE).sqrt();
     }
     (out, base_bias + b_extra)
 }
@@ -1808,7 +1921,7 @@ mod tests {
         let mut u = [0.0f32; PCA_DIMS];
         let mut norm2 = 0.0f32;
         for d in 0..PCA_DIMS {
-            u[d] = v[d] / (eig[d] + 0.025).sqrt();
+            u[d] = v[d] / (eig[d] + WHITEN_RIDGE).sqrt();
             norm2 += u[d] * u[d];
         }
         let r_exact = norm2.sqrt();
@@ -1844,8 +1957,43 @@ mod tests {
             &clf,
         );
         assert!(sc[0] < 0.20, "white car must be rejected, got {}", sc[0]);
-        assert!(sc[1] < 0.30, "red roof must be rejected, got {}", sc[1]);
-        assert!(sc[2] > 0.60, "shadowed red car must be rescued, got {}", sc[2]);
+        assert!(sc[1] < 0.16, "red roof must be strongly rejected, got {}", sc[1]);
+        assert!(sc[2] > 0.58, "shadowed red car must be rescued, got {}", sc[2]);
         assert!(sc[3] > 0.85, "bright red car must score high, got {}", sc[3]);
+    }
+
+    #[test]
+    fn visual_clf_gate_suppresses_non_matches_and_keeps_high_z_hits() {
+        let clf = LinearClf {
+            w: [0.0; PCA_DIMS],
+            b: 0.0,
+            subtractive_only: false,
+            pos_set: HashSet::new(),
+            neg_set: HashSet::new(),
+        };
+        let sc = apply_visual_clf(&[0, 1, 2], &[-2.0, 0.0, 4.5], &[3.0, 3.0, 3.0], &clf);
+        assert!(sc[0] < 0.01, "z=-2 non-match must be gated out, got {}", sc[0]);
+        assert!(sc[1] < 0.05, "z=0 non-match must be gated out, got {}", sc[1]);
+        assert!(sc[2] > 0.88, "z=4.5 positive match must pass gate, got {}", sc[2]);
+    }
+
+    #[test]
+    fn qe_blend_reproduces_calibrate_blend_exactly() {
+        let base = vec![0.05, 0.15, 0.35, 0.62, 0.88, 0.96];
+        let z_aux = vec![-1.2, 0.4, 1.8, 3.1, 4.7, 5.9];
+        let (probs, l_lo, z_lo, slope) = calibrate_blend_to_probs(&base, &z_aux, 0.28);
+        let qe = QeParams {
+            wf_p: [0.0; PCA_DIMS],
+            wc_p: [0.0; PCA_DIMS],
+            qe_ctx_w: 0.20,
+            l_lo,
+            z_lo,
+            slope,
+            aux_weight: 0.28,
+        };
+        let reproduced = apply_qe_blend(&base, &z_aux, &qe);
+        for (a, b) in probs.iter().zip(&reproduced) {
+            assert!((a - b).abs() < 1e-6, "QE mismatch: {a} vs {b}");
+        }
     }
 }

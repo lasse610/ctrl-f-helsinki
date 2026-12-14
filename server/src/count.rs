@@ -9,17 +9,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PROB_STRATA_META: [(&str, &str, f32, f32, usize); NUM_STRATA] = [
-    ("S1", "≥80%", 0.80, 1.01, 6),
-    ("S2", "50–80%", 0.50, 0.80, 6),
+    ("S1", "≥80%", 0.80, 1.01, 5),
+    ("S2", "50–80%", 0.50, 0.80, 5),
     ("S3", "25–50%", 0.25, 0.50, 5),
-    ("S4", "12–25%", 0.12, 0.25, 3),
+    ("S4", "12–25%", 0.12, 0.25, 5),
 ];
 
 pub const Z_STRATA_META: [(&str, &str, f32, usize); NUM_STRATA] = [
-    ("S1", "≥5.5σ", 5.5, 6),
-    ("S2", "4.5–5.5σ", 4.5, 6),
+    ("S1", "≥5.5σ", 5.5, 5),
+    ("S2", "4.5–5.5σ", 4.5, 5),
     ("S3", "3.8–4.5σ", 3.8, 5),
-    ("S4", "3.2–3.8σ", 3.2, 3),
+    ("S4", "3.2–3.8σ", 3.2, 5),
 ];
 
 #[derive(Clone, Debug)]
@@ -44,6 +44,9 @@ pub struct CountInitResponse {
     pub sid: String,
     pub query: String,
     pub n_objects: usize,
+    pub pool_total: usize,
+    pub pool_kind: String,
+    pub is_prob: bool,
     pub strata: Vec<StratumInfo>,
     pub drawn: Vec<CountDrawnItem>,
 }
@@ -179,11 +182,16 @@ impl CountStore {
             })
             .collect();
 
+        let pool_total: usize = strata_info.iter().map(|s| s.n_total).sum();
+        let pool_kind = if s1_strata.is_some() { "stage1" } else { "stage2" }.to_string();
         let csid = format!("oc_{}", self.seq.fetch_add(1, Ordering::Relaxed));
         let resp = CountInitResponse {
             sid: csid.clone(),
             query: label,
             n_objects: meta.len(),
+            pool_total,
+            pool_kind,
+            is_prob,
             strata: strata_info,
             drawn,
         };
@@ -287,13 +295,15 @@ mod tests {
         };
         let init = store.init("bright red car".into(), true, &[], &[], Some(&s1), &meta);
         assert_eq!(init.strata.len(), 3);
+        assert_eq!(init.pool_total, 1_200 + 8_400 + 22_000);
+        assert_eq!(init.pool_kind, "stage1");
         assert_eq!(init.strata[0].n_total, 1_200);
-        assert_eq!(init.strata[0].remaining, 20 - 6);
+        assert_eq!(init.strata[0].remaining, 20 - 5);
         assert_eq!(init.strata[1].n_total, 8_400);
-        assert_eq!(init.strata[1].remaining, 20 - 6);
+        assert_eq!(init.strata[1].remaining, 20 - 5);
         assert_eq!(init.strata[2].n_total, 22_000);
         assert_eq!(init.strata[2].remaining, 10 - 5);
-        assert_eq!(init.drawn.len(), 6 + 6 + 5);
+        assert_eq!(init.drawn.len(), 5 + 5 + 5);
 
         let mut alloc = HashMap::new();
         alloc.insert("S3".to_string(), 10); // request more than remaining (5)

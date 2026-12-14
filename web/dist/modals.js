@@ -3,6 +3,80 @@
  * Audited Count (Neyman-stratified city-wide object count estimator) modal + 2× loupe.
  */
 import { applyThumb, fetchCountDraw, fetchCountInit, fetchRefineTiles, getThumbUrl, prefetchThumbs, } from './api.js';
+/** Lanczos approximation of `ln(Gamma(z))` for overflow-free binomial tail probabilities at any `n`. */
+function lnGamma(z) {
+    const cof = [
+        76.18009172947146, -86.50532032941677, 24.01409824083091,
+        -1.231739572450155, 0.001208650973866179, -0.000005395239384953,
+    ];
+    let x = z;
+    let tmp = x + 5.5;
+    tmp -= (x + 0.5) * Math.log(tmp);
+    let ser = 1.000000000190015;
+    for (let j = 0; j < cof.length; j++) {
+        x += 1;
+        ser += cof[j] / x;
+    }
+    return -tmp + Math.log((2.5066282746310005 * ser) / z);
+}
+/** Exact binomial CDF `P(X <= k | n, p)` computed in log-space (zero overflow up to `n >= 10,000`). */
+function binomCdf(k, n, p) {
+    if (p <= 0)
+        return 1;
+    if (p >= 1)
+        return k >= n ? 1 : 0;
+    const lnFactN = lnGamma(n + 1);
+    const lnP = Math.log(p);
+    const lnQ = Math.log(1 - p);
+    let sum = 0;
+    for (let i = 0; i <= k; i++) {
+        const lnTerm = lnFactN - lnGamma(i + 1) - lnGamma(n - i + 1) + i * lnP + (n - i) * lnQ;
+        sum += Math.exp(lnTerm);
+    }
+    return Math.min(1, sum);
+}
+/** Exact two-sided `(1 - alpha)` Clopper–Pearson interval `[L, U]` for `k` hits in `n` trials. */
+function clopperPearson(k, n, alpha = 0.05) {
+    if (n <= 0)
+        return [0, 1];
+    const half = alpha / 2;
+    let lo = 0;
+    if (k === n) {
+        lo = Math.pow(half, 1 / n);
+    }
+    else if (k > 0) {
+        let a = 0;
+        let b = k / n;
+        for (let it = 0; it < 40; it++) {
+            const m = 0.5 * (a + b);
+            // P(X >= k | m) = 1 - P(X <= k - 1 | m)
+            const tailHi = 1 - binomCdf(k - 1, n, m);
+            if (tailHi > half)
+                b = m;
+            else
+                a = m;
+        }
+        lo = 0.5 * (a + b);
+    }
+    let hi = 1;
+    if (k === 0) {
+        hi = 1 - Math.pow(half, 1 / n);
+    }
+    else if (k < n) {
+        let a = k / n;
+        let b = 1;
+        for (let it = 0; it < 40; it++) {
+            const m = 0.5 * (a + b);
+            const tailLo = binomCdf(k, n, m);
+            if (tailLo > half)
+                a = m;
+            else
+                b = m;
+        }
+        hi = 0.5 * (a + b);
+    }
+    return [lo, hi];
+}
 function el(id) {
     return document.getElementById(id);
 }
@@ -172,9 +246,11 @@ export class AuditModal {
     computeEstimate() {
         const sess = this.cntSession;
         if (!sess)
-            return { total: 0, ci: 0, rows: [] };
+            return { total: 0, lo: 0, hi: 0, halfWidth: 0, poolTotal: 0, rows: [] };
         let total = 0;
-        let totalVar = 0;
+        let errLo2 = 0;
+        let errHi2 = 0;
+        let poolTotal = 0;
         const rows = [];
         for (const st of sess.strata) {
             const samples = sess.drawn.filter((d) => d.stratum === st.name);
@@ -182,12 +258,20 @@ export class AuditModal {
             const k = samples.reduce((acc, d) => acc + d.hit, 0);
             const p = n > 0 ? k / n : 0;
             const est = st.N * p;
-            // Finite-population-corrected Laplace-smoothed variance estimate.
-            const pSmooth = (k + 0.5) / (n + 1);
-            const fpc = st.N > 1 ? Math.max(0, 1 - n / st.N) : 0;
-            const variance = n > 0 ? (st.N * st.N * pSmooth * (1 - pSmooth) * fpc) / (n + 1) : 0;
+            // Exact Clopper–Pearson 95% interval with finite-population correction, combined across
+            // independent strata via MOVER (Zou & Donner square-and-add for asymmetric bounds).
+            const [cpLo, cpHi] = clopperPearson(k, n, 0.05);
+            const fpc = st.N > 1 ? Math.sqrt(Math.max(0, 1 - n / st.N)) : 0;
+            const pLo = Math.max(0, p - (p - cpLo) * fpc);
+            const pHi = Math.min(1, p + (cpHi - p) * fpc);
+            const lo = st.N * pLo;
+            const hi = st.N * pHi;
+            const dLo = est - lo;
+            const dHi = hi - est;
             total += est;
-            totalVar += variance;
+            errLo2 += dLo * dLo;
+            errHi2 += dHi * dHi;
+            poolTotal += st.N;
             rows.push({
                 name: st.name,
                 label: st.label,
@@ -197,10 +281,14 @@ export class AuditModal {
                 k,
                 p,
                 est,
-                sd: Math.sqrt(variance),
+                lo,
+                hi,
+                halfWidth: 0.5 * (hi - lo),
             });
         }
-        return { total, ci: 1.96 * Math.sqrt(totalVar), rows };
+        const lo = Math.max(0, total - Math.sqrt(errLo2));
+        const hi = Math.min(poolTotal, total + Math.sqrt(errHi2));
+        return { total, lo, hi, halfWidth: 0.5 * (hi - lo), poolTotal, rows };
     }
     renderCount() {
         const sess = this.cntSession;
@@ -208,11 +296,18 @@ export class AuditModal {
             return;
         const est = this.computeEstimate();
         const totalVal = Math.round(est.total);
-        const ciVal = Math.round(est.ci);
-        const lo = Math.max(0, totalVal - ciVal);
-        const hi = totalVal + ciVal;
-        const relPct = totalVal > 0 ? Math.round((100 * ciVal) / totalVal) : 0;
-        el('cbig').textContent = `${totalVal.toLocaleString()} ± ${ciVal.toLocaleString()}`;
+        const lo = Math.round(est.lo);
+        const hi = Math.round(est.hi);
+        const halfVal = Math.round(est.halfWidth);
+        const relPct = totalVal > 0 ? Math.round((100 * halfVal) / totalVal) : 0;
+        const poolN = sess.pool_total ?? est.poolTotal;
+        const poolDesc = sess.pool_kind === 'stage1'
+            ? `${poolN.toLocaleString()} Stage-1 proposals`
+            : `${poolN.toLocaleString()} deduplicated candidates`;
+        el('cbig').textContent =
+            totalVal === 0 && hi > 0
+                ? `0 [0–${hi.toLocaleString()}]`
+                : `${totalVal.toLocaleString()} [${lo.toLocaleString()}–${hi.toLocaleString()}]`;
         const cstatus = el('cstatus');
         cstatus.textContent =
             totalVal === 0
@@ -220,12 +315,15 @@ export class AuditModal {
                 : relPct <= 15
                     ? `±${relPct}% · Ready`
                     : `±${relPct}%`;
+        const tailNote = sess.is_prob === false
+            ? 'lower bound; excludes lower-z tail & unmasked objects'
+            : 'lower bound; excludes <12% tail & unmasked objects';
         el('cci').textContent =
-            `95% CI [${lo.toLocaleString()}, ${hi.toLocaleString()}] · ${sess.drawn.length} audited across ${est.rows.length} strata`;
+            `95% exact CI [${lo.toLocaleString()}, ${hi.toLocaleString()}] · ${sess.drawn.length} audited of ${poolDesc} (${tailNote})`;
         // Build stratum breakdown table safely via DOM APIs.
         const tbl = el('ctbl');
         tbl.innerHTML =
-            '<tr><th>Stratum</th><th>Pool</th><th>Audited</th><th>Precision</th><th>Est.</th><th>±95%</th></tr>';
+            '<tr><th>Stratum</th><th>Pool</th><th>Audited</th><th>Precision</th><th>Est.</th><th>95% CI</th></tr>';
         for (const r of est.rows) {
             const tr = document.createElement('tr');
             tr.className = 'srow' + (this.cntFilter === r.name ? ' sel' : '');
@@ -235,7 +333,7 @@ export class AuditModal {
                 `${r.k}/${r.n}`,
                 r.n ? `${Math.round(r.p * 100)}%` : '—',
                 Math.round(r.est).toLocaleString(),
-                `±${Math.round(1.96 * r.sd).toLocaleString()}`,
+                `[${Math.round(r.lo).toLocaleString()}, ${Math.round(r.hi).toLocaleString()}]`,
             ];
             for (let i = 0; i < cells.length; i++) {
                 const td = document.createElement('td');
@@ -304,11 +402,11 @@ export class AuditModal {
         const est = this.computeEstimate();
         const alloc = {};
         let left = 16;
-        // Neyman allocation: sample proportionally to stratum standard deviation `sd`.
+        // Target the widest strata first using each stratum's actual exact CI half-width.
         const eligible = est.rows.filter((r) => r.remaining > 0);
-        const sumWeight = eligible.reduce((acc, r) => acc + Math.max(r.sd, r.N * 0.01), 0) || 1;
+        const sumWeight = eligible.reduce((acc, r) => acc + Math.max(r.halfWidth, r.N * 0.005), 0) || 1;
         for (const r of eligible) {
-            const share = Math.max(1, Math.round((16 * Math.max(r.sd, r.N * 0.01)) / sumWeight));
+            const share = Math.max(1, Math.round((16 * Math.max(r.halfWidth, r.N * 0.005)) / sumWeight));
             const take = Math.min(r.remaining, share, left);
             if (take > 0) {
                 alloc[r.name] = take;
@@ -339,9 +437,12 @@ export class AuditModal {
             return;
         const est = this.computeEstimate();
         const total = Math.round(est.total);
-        const ci = Math.round(est.ci);
+        const lo = Math.round(est.lo);
+        const hi = Math.round(est.hi);
+        const poolN = sess.pool_total ?? est.poolTotal;
         const summary = `Ctrl+F Helsinki · "${sess.query || 'visual query'}": ` +
-            `${total.toLocaleString()} ± ${ci.toLocaleString()} (95% CI, ${sess.drawn.length} audited across 564.1 km²)`;
+            `${total.toLocaleString()} (95% exact CI [${lo.toLocaleString()}, ${hi.toLocaleString()}], ` +
+            `${sess.drawn.length} audited among ${poolN.toLocaleString()} candidates ≥12%; lower bound over 564.1 km²)`;
         void navigator.clipboard?.writeText(summary).catch(() => { });
         this.close();
         this.cb.onToast('Copied audited count to clipboard');

@@ -94,6 +94,10 @@ export interface CountSample {
 export interface CountSession {
   sid: string;
   query: string;
+  n_objects?: number;
+  pool_total?: number;
+  pool_kind?: 'stage1' | 'stage2' | string;
+  is_prob?: boolean;
   strata: CountStratum[];
   drawn: CountSample[];
 }

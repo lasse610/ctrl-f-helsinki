@@ -7,6 +7,7 @@ import { AerialCompositor } from './gl.js';
 import { isViewportInsideBorder, lonLatToMerc } from './geo.js';
 import type { Camera, LonLat, TileEntry } from './types.js';
 
+const TILE_EPOCH = 'v2'; // Bump whenever `.cftil` tiles are patched so immutable CDN/browser caches refresh.
 const MAX_TILE_CACHE = 4500;
 const MAX_CONCURRENT_BLOCKS = 6;
 const BLOCK_SPAN = 2; // 2×2 Hilbert tile block (/tile_block2)
@@ -53,7 +54,7 @@ export class TileManager {
   /** Preload the full `z=10..14` Helsinki overview pyramid in one binary fetch. */
   preloadOverview(): void {
     if (this.selfHostedMaxZ < 10) return;
-    void fetch('/tile_pyramid/2026/10/14')
+    void fetch(`/tile_pyramid/2026/10/14?v=${TILE_EPOCH}`)
       .then((r) => (r.ok ? r.arrayBuffer() : null))
       .then((buf) => (buf ? this.unpackTilePack(buf, 'py') : undefined))
       .catch(() => {});
@@ -65,7 +66,7 @@ export class TileManager {
     const qlon = (Math.round(lon * 2000) / 2000).toFixed(4);
     const qlat = (Math.round(lat * 2000) / 2000).toFixed(4);
     const z1 = Math.min(this.selfHostedMaxZ, maxZ);
-    void fetch(`/tile_shaft?year=2026&z0=15&z1=${z1}&lon=${qlon}&lat=${qlat}`)
+    void fetch(`/tile_shaft?year=2026&z0=15&z1=${z1}&lon=${qlon}&lat=${qlat}&v=${TILE_EPOCH}`)
       .then((r) => (r.ok ? r.arrayBuffer() : null))
       .then((buf) => (buf ? this.unpackTilePack(buf, 'sh') : undefined))
       .catch(() => {});
@@ -287,7 +288,7 @@ export class TileManager {
       const ctrl = new AbortController();
       this.activeBlockControllers.set(job.key, ctrl);
 
-      void fetch(`/tile_block2/2026/${job.z}/${job.bx}/${job.by}`, { signal: ctrl.signal })
+      void fetch(`/tile_block2/2026/${job.z}/${job.bx}/${job.by}?v=${TILE_EPOCH}`, { signal: ctrl.signal })
         .then((r) => (r.ok ? r.arrayBuffer() : null))
         .then((buf) => {
           if (!buf) return;
