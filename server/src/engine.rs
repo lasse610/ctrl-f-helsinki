@@ -486,7 +486,7 @@ impl QueryEngine {
             (sess.scorer.clone(), sess.is_prob, cutoff, sess.min_area, sess.max_area)
         };
 
-        if let Some(raw_vp) = self.db.viewport_objects_exact(xmin, ymin, xmax, ymax, 2_500) {
+        if let Some(raw_vp) = self.db.viewport_objects_exact(xmin, ymin, xmax, ymax, 8_000) {
             let meta = self.db.meta();
             let vp_ids: Vec<u32> = raw_vp
                 .into_iter()
@@ -923,7 +923,6 @@ impl QueryEngine {
         noun: &str,
         filter: &Stage1Filter<'_>,
     ) -> SingleTextResult {
-        let want = Self::stage1_want(db, 8_000);
         let v_noun = self.embed_text(noun);
         let v_obj = self.embed_text("object");
         let (q_noun_fg, b_noun_fg) = CfObj::project_query(&v_noun, db.mu_fg(), db.proj_fg());
@@ -962,9 +961,10 @@ impl QueryEngine {
             }
             q_s1_fg[d] = q_target[d] - 0.55 * (comp_sum / n_comp) + 0.35 * q_noun_fg[d];
         }
-        let r_col = db.stage1_sq4_scan(&self.pool, false, &q_s1_fg, want, filter, None);
-        let r_raw = db.stage1_sq4_scan(&self.pool, false, q_target, want / 2, filter, None);
-        let r_ctx = db.stage1_sq4_scan(&self.pool, true, &q_noun_ctx, want / 2, filter, None);
+        let want_col = if db.n() > 500_000 { 10_000 } else { 3_000 };
+        let r_col = db.stage1_sq4_scan(&self.pool, false, &q_s1_fg, want_col, filter, None);
+        let r_raw = db.stage1_sq4_scan(&self.pool, false, q_target, want_col * 2 / 5, filter, None);
+        let r_ctx = db.stage1_sq4_scan(&self.pool, true, &q_noun_ctx, want_col / 6, filter, None);
         let mut cand = r_col.ids;
         cand.extend_from_slice(&r_raw.ids);
         cand.extend_from_slice(&r_ctx.ids);
@@ -1419,7 +1419,7 @@ impl QueryEngine {
         let anchors: Vec<MatchItem> = raw.anchors.into_iter()
             .filter(|a| self.is_in_border(a.id))
             .collect();
-        let (ids, scores) = dedup_spatial(&self.db, &ord_ids, &ord_sc, 18_000, raw.is_prob, if rare { 40.0 } else { 0.0 });
+        let (ids, scores) = dedup_spatial(&self.db, &ord_ids, &ord_sc, 25_000, raw.is_prob, if rare { 40.0 } else { 0.0 });
         let suggested_th = if raw.is_prob {
             if matches!(raw.scorer, QueryScorer::ColorAttr { .. }) { 0.40 } else { 0.50 }
         } else if rare {
@@ -1451,7 +1451,7 @@ impl QueryEngine {
         let meta = self.db.meta();
         let affine = Tm35Affine::from_bounds_tm35(self.db.hdr.bounds_tm35);
         let mut heat = Vec::new();
-        for (&id, &sc) in sess.ids.iter().zip(&sess.scores).take(15_000) {
+        for (&id, &sc) in sess.ids.iter().zip(&sess.scores).take(25_000) {
             if sc < h_cut { break; }
             let (cx, cy) = meta[id as usize].center();
             let (lon, lat) = affine.to_wgs84(cx, cy);
