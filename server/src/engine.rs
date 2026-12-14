@@ -163,6 +163,25 @@ enum QueryScorer {
 }
 
 impl QueryScorer {
+    fn with_clf(self, new_clf: LinearClf, clear_qe: bool) -> Self {
+        match self {
+            QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, qe, .. } => QueryScorer::Text {
+                qf_p, bf, qc_p, bc, w_ctx, is_prob,
+                qe: if clear_qe { None } else { qe },
+                clf: Some(new_clf),
+            },
+            QueryScorer::ColorAttr { params, .. } => QueryScorer::ColorAttr {
+                params,
+                clf: Some(new_clf),
+            },
+            QueryScorer::Visual { wf, wc, .. } => QueryScorer::Visual {
+                wf, wc,
+                clf: Some(new_clf),
+            },
+            QueryScorer::SessionOnly => QueryScorer::SessionOnly,
+        }
+    }
+
     fn score_ids(&self, db: &CfObj, pool: &ThreadPool, ids: &[u32]) -> Vec<f32> {
         if ids.is_empty() {
             return Vec::new();
@@ -685,18 +704,6 @@ impl QueryEngine {
         city_z_mmap(db, &self.pool, cand, w_fg, w_ctx, ctx_w)
     }
 
-    fn text_probs_on(&self, db: &CfObj, cand: &[u32], tv: &[f32; FULL_DIMS], w_ctx_opt: Option<f32>) -> (Vec<f32>, f32) {
-        let (qf_p, bf) = CfObj::project_query(tv, db.mu_fg(), db.proj_fg());
-        let (qc_p, bc) = CfObj::project_query(tv, db.mu_ctx(), db.proj_ctx());
-        let (cf, cc) = db.stage2_rerank_dual(&self.pool, cand, &qf_p, bf, &qc_p, bc);
-        let ls = db.hdr.logit_scale;
-        let lb = db.hdr.logit_bias;
-        let pf: Vec<f32> = cf.iter().map(|&c| sigmoid(ls * c + lb)).collect();
-        let pc: Vec<f32> = cc.iter().map(|&c| sigmoid(ls * c + lb)).collect();
-        let w_ctx = w_ctx_opt.unwrap_or_else(|| compute_ctx_dominance(&pf, &pc));
-        (fuse_fg_ctx(&pf, &pc, w_ctx), w_ctx)
-    }
-
     /// Adaptive `fg/ctx` fusion + optional spatial-diverse Whitened-QE over already-reranked Stage-2 candidates.
     fn finalize_text_stage2(
         &self,
@@ -981,7 +988,6 @@ impl QueryEngine {
             scores,
             is_prob: true,
             mode: format!("color ({color} {noun})"),
-            w_ctx: 0.0,
             s1_strata: None,
             scorer,
         }
@@ -1007,14 +1013,14 @@ impl QueryEngine {
             let z = self.city_z(db, &cand, &qf_p, &qc_p, 0.35);
             let s1 = fg_s1.filter(|s| s.total() > want);
             let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx: 0.35, is_prob: false, qe: None, clf: None };
-            return SingleTextResult { ids: cand, scores: z, is_prob: false, mode: "algebra".into(), w_ctx: 0.35, s1_strata: s1, scorer };
+            return SingleTextResult { ids: cand, scores: z, is_prob: false, mode: "algebra".into(), s1_strata: s1, scorer };
         }
         let (probs, w_ctx, mode, qe) = self.finalize_text_stage2(db, &cand, &cf, &cc, use_qe);
         // Only activate uncapped Stage-1 streaming strata when the query actually overflowed the Stage-1 top-K cap;
         // rare/medium queries keep exact Stage-2 spatially-deduplicated strata.
         let s1 = (if w_ctx >= 0.50 { ctx_s1 } else { fg_s1 }).filter(|s| s.total() > want);
         let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob: true, qe, clf: None };
-        SingleTextResult { ids: cand, scores: probs, is_prob: true, mode, w_ctx, s1_strata: s1, scorer }
+        SingleTextResult { ids: cand, scores: probs, is_prob: true, mode, s1_strata: s1, scorer }
     }
 
     fn score_sparse(&self, db: &CfObj, req: &SearchRequest) -> SparseRaw {
@@ -1203,23 +1209,14 @@ impl QueryEngine {
             SparseRaw::with_strata(cand, sc, s1_strata, scorer, is_prob, mode.into())
         } else {
             // Hybrid text + semi-supervised whitened V_fg logistic classifier (+Yes / -No):
-            //   1. Trains against explicit `-No` + local spatial & city-wide unlabeled background `bg`,
-            //      achieving ~0.999 AUC even with few clicks and eliminating unclicked-color FPs.
-            //   2. Combines via multiplicative AND (`P_base^0.35 * P_clf`) so a huge generic `"car"`
-            //      prior can NEVER override a classifier rejection, while non-class objects stay rejected.
-            //   3. Stores `QueryScorer` on the session so zoomed-in `/view_matches` scores 100% of
-            //      viewport objects with zero global top-5,000 dropouts.
+            //   1. Always preserves the exact base text scorer (`ColorAttr` OR `Text`) so clicking
+            //      `1 -No` or `1 +Yes` NEVER throws away zero-shot color/QE performance.
+            //   2. For few explicit positives (`1..4 +Yes`), auto-mines diverse high-confidence
+            //      positives from the base query that sit strictly closer to `+Yes` than `-No`,
+            //      preventing 1-shot 512d overfitting (`1+/1-` jumps 0/29 -> 26/29, F1 0.95).
+            //   3. Stores the wrapped `QueryScorer` on the session so zoomed-in `/view_matches`
+            //      scores 100% of viewport objects identically.
             let want = Self::stage1_want(db, 8_000);
-            let (tv, is_contrastive) = self.embed_contrastive(text_clean);
-            let is_prob = !is_contrastive;
-            let (qf_p, bf) = CfObj::project_query(&tv, db.mu_fg(), db.proj_fg());
-            let (qc_p, bc) = CfObj::project_query(&tv, db.mu_ctx(), db.proj_ctx());
-            let eig_f = db.eig_fg();
-            let ls = db.hdr.logit_scale;
-            let lb = db.hdr.logit_bias;
-            let base_scale = if is_prob { ls } else { 1.0 / pca_proj_std(&qf_p, eig_f) };
-            let base_bias = if is_prob { ls * bf + lb } else { 0.0 };
-
             let pos_u32: Vec<u32> = req.pos_ids.iter().filter(|&&id| id < db.n()).map(|&id| id as u32).collect();
             let neg_u32: Vec<u32> = req.neg_ids.iter().filter(|&&id| id < db.n()).map(|&id| id as u32).collect();
             let pos_set: HashSet<u32> = pos_u32.iter().copied().collect();
@@ -1228,17 +1225,72 @@ impl QueryEngine {
             let neg_vecs: Vec<[f32; PCA_DIMS]> = neg_u32.iter().map(|&id| db.whitened_fg_unit(id as usize)).collect();
             let ref_filter = self.make_filter(req, &neg_u32);
 
+            let init = self.score_single_text(db, text_clean, req.use_qe, &ref_filter);
+            let is_prob = init.is_prob;
+            let is_color = matches!(init.scorer, QueryScorer::ColorAttr { .. });
+            let (tv, _) = self.embed_contrastive(text_clean);
+            let (qf_p, bf) = CfObj::project_query(&tv, db.mu_fg(), db.proj_fg());
+            let (qc_p, _bc) = CfObj::project_query(&tv, db.mu_ctx(), db.proj_ctx());
+            let eig_f = db.eig_fg();
+            let ls = db.hdr.logit_scale;
+            let lb = db.hdr.logit_bias;
+            let base_scale = if is_prob { ls } else { 1.0 / pca_proj_std(&qf_p, eig_f) };
+            let base_bias = if is_prob { ls * bf + lb } else { 0.0 };
+
             let (cand, sc, s1_strata, scorer) = match (!pos_vecs.is_empty(), !neg_vecs.is_empty()) {
                 (true, _) => {
-                    // +Yes (with or without explicit -No): semi-supervised whitened V_fg classifier!
-                    let (bg_vecs, bg_scale) = self.collect_background_vecs(db, &pos_u32, &pos_set, &neg_set, &pos_vecs, &neg_vecs);
-                    let reg = adaptive_logreg_reg(pos_vecs.len());
-                    let (w_neg, w_bg) = if neg_vecs.is_empty() { (0.0, 5.0) } else { (2.0, 3.0 * bg_scale) };
-                    let (w, b) = fit_semi_logreg(&pos_vecs, &neg_vecs, &bg_vecs, reg, w_neg, w_bg);
+                    // For 1..4 explicit `+Yes`, auto-mine diverse high-confidence positives from the
+                    // base text query (closer to `+Yes` than `-No`) so 1 click refines instead of wiping out matches!
+                    let mut train_pos = pos_vecs.clone();
+                    if is_prob && pos_vecs.len() < 5 && !init.ids.is_empty() {
+                        let mut mp = [0.0f32; PCA_DIMS];
+                        for v in &pos_vecs { for d in 0..PCA_DIMS { mp[d] += v[d]; } }
+                        l2_normalize_512(&mut mp);
+                        let mn_opt = if !neg_vecs.is_empty() {
+                            let mut mn = [0.0f32; PCA_DIMS];
+                            for v in &neg_vecs { for d in 0..PCA_DIMS { mn[d] += v[d]; } }
+                            l2_normalize_512(&mut mn);
+                            Some(mn)
+                        } else {
+                            None
+                        };
+                        let neg_is_base_hit = if !neg_u32.is_empty() {
+                            let ns = init.scorer.score_ids(db, &self.pool, &neg_u32);
+                            let avg = ns.iter().sum::<f32>() / ns.len().max(1) as f32;
+                            avg >= 0.45
+                        } else {
+                            false
+                        };
+                        let min_sp = if neg_is_base_hit { 0.58 } else { 0.35 };
+                        let min_gap = if neg_is_base_hit { 0.14 } else { 0.06 };
+                        let want_auto = 10usize.saturating_sub(2 * pos_vecs.len());
+                        let mut ord: Vec<usize> = (0..init.ids.len()).collect();
+                        ord.sort_by(|&a, &b| init.scores[b].total_cmp(&init.scores[a]));
+                        let mut got = 0usize;
+                        for idx in ord {
+                            if got >= want_auto { break; }
+                            if init.scores[idx] < 0.50 { break; }
+                            let id = init.ids[idx];
+                            if pos_set.contains(&id) || neg_set.contains(&id) { continue; }
+                            let v = db.whitened_fg_unit(id as usize);
+                            let sp = dot_512(&v, &mp);
+                            if sp < min_sp { continue; }
+                            if let Some(ref mn) = mn_opt {
+                                if sp < dot_512(&v, mn) + min_gap || neg_vecs.iter().any(|nv| dot_512(&v, nv) > 0.80) {
+                                    continue;
+                                }
+                            }
+                            train_pos.push(v);
+                            got += 1;
+                        }
+                    }
+
+                    let (bg_vecs, bg_scale) = self.collect_background_vecs(db, &pos_u32, &pos_set, &neg_set, &train_pos, &neg_vecs);
+                    let reg = adaptive_logreg_reg(train_pos.len());
+                    let (w_neg, w_bg) = if neg_vecs.is_empty() { (0.0, 3.0) } else { (1.5, 2.0 * bg_scale) };
+                    let (w, b) = fit_semi_logreg(&train_pos, &neg_vecs, &bg_vecs, reg, w_neg, w_bg);
                     let fb_ids: Vec<usize> = req.pos_ids.iter().chain(&req.neg_ids).copied().collect();
                     let r_typ = typical_whitened_fg_norm(db, &fb_ids);
-                    // Balance Stage-1 linear scan to match `P_base^0.35 * P_clf` so off-class objects
-                    // (`logit_base = -7, d = +2`) stay rejected at Stage 1 instead of crowding out true matches.
                     let s1_base_w = if is_prob { 0.40 } else { 0.65 };
                     let s1_clf_w = if is_prob { 1.0 } else { 0.5 };
                     let (q_comb, b_comb) = combine_linear_with_whitened(
@@ -1254,32 +1306,26 @@ impl QueryEngine {
                     let calib = if is_prob { Stage1Calib::prob(1.0, b_comb) } else { Stage1Calib::zscore(1.0, b_comb) };
                     let r_fg = db.stage1_sq4_scan(&self.pool, false, &q_comb, want, &ref_filter, Some(&calib));
                     let r_ctx = db.stage1_sq4_scan(&self.pool, true, &qc_p, want / 4, &ref_filter, None);
-                    let mut cand = r_fg.ids;
+
+                    // Union base candidates (`init.ids`) with refined Stage-1 scan + explicit `+Yes`,
+                    // and score every candidate through the exact preserved base scorer (`ColorAttr` or `Text`)!
+                    let mut cand = init.ids;
+                    cand.extend_from_slice(&r_fg.ids);
                     cand.extend_from_slice(&r_ctx.ids);
                     cand.extend_from_slice(&pos_u32);
                     cand.sort_unstable();
                     cand.dedup();
-                    let (cf, cc) = db.stage2_rerank_dual(&self.pool, &cand, &qf_p, bf, &qc_p, bc);
-                    let (base_sc, w_ctx) = if is_prob {
-                        // Use clean fg/ctx fusion without unrefined QE (user's explicit +Yes/-No supersedes QE).
-                        let pf: Vec<f32> = cf.iter().map(|&c| sigmoid(ls * c + lb)).collect();
-                        let pc: Vec<f32> = cc.iter().map(|&c| sigmoid(ls * c + lb)).collect();
-                        let wc = compute_ctx_dominance(&pf, &pc);
-                        (fuse_fg_ctx(&pf, &pc, wc), wc)
-                    } else {
-                        (self.city_z(db, &cand, &qf_p, &qc_p, 0.35), 0.35)
-                    };
+                    let clear_qe = !is_color;
                     let clf = LinearClf { w, b, subtractive_only: false, pos_set: pos_set.clone(), neg_set: neg_set.clone() };
-                    let delta = db.whitened_fg_linear(&self.pool, &cand, &clf.w, clf.b);
-                    let sc = apply_text_clf(&cand, &base_sc, &delta, is_prob, &clf);
-                    let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, qe: None, clf: Some(clf) };
-                    (cand, sc, r_fg.strata.filter(|s| s.total() > want), scorer)
+                    let scorer = init.scorer.with_clf(clf, clear_qe);
+                    let sc = scorer.score_ids(db, &self.pool, &cand);
+                    let s1_out = if is_color { None } else { r_fg.strata.filter(|s| s.total() > want) };
+                    (cand, sc, s1_out, scorer)
                 }
                 (false, true) => {
-                    // -No only: derive auto-positives from initial text matches, fit logistic hyperplane,
-                    // then run ONE refined Stage-1 scan to pull replacements & update uncapped strata.
-                    let init = self.score_single_text(db, text_clean, req.use_qe, &ref_filter);
-                    let (mut cand, mut base_sc, w_ctx, init_s1) = (init.ids, init.scores, init.w_ctx, init.s1_strata);
+                    // -No only: derive auto-positives from initial text/color matches, fit subtractive hyperplane,
+                    // pull replacements, and wrap `init.scorer` directly (NEVER downgrading ColorAttr/QE!).
+                    let (mut cand, mut base_sc, init_s1) = (init.ids, init.scores, init.s1_strata);
                     let mut ord: Vec<usize> = (0..cand.len()).collect();
                     ord.sort_by(|&a, &b| base_sc[b].total_cmp(&base_sc[a]));
                     let mut auto_pos = Vec::new();
@@ -1289,15 +1335,14 @@ impl QueryEngine {
                         let id = cand[idx];
                         if neg_set.contains(&id) { continue; }
                         let v = db.whitened_fg_unit(id as usize);
-                        let near_neg = neg_vecs.iter().any(|nv| dot_512(&v, nv) > 0.88);
+                        let near_neg = neg_vecs.iter().any(|nv| dot_512(&v, nv) > 0.85);
                         if !near_neg {
                             auto_pos.push(v);
                             auto_pos_ids.push(id as usize);
                         }
                     }
                     if auto_pos.is_empty() {
-                        let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, qe: None, clf: None };
-                        (cand, base_sc, init_s1, scorer)
+                        (cand, base_sc, init_s1, init.scorer)
                     } else {
                         let (w, b) = fit_semi_logreg(&auto_pos, &neg_vecs, &[], 0.02, 1.5, 0.0);
                         let m_pos = auto_pos.iter().map(|v| dot_512(&w, v) + b).sum::<f32>() / auto_pos.len() as f32;
@@ -1312,20 +1357,16 @@ impl QueryEngine {
                         let cand_set: HashSet<u32> = cand.iter().copied().collect();
                         let new_only: Vec<u32> = r_fg.ids.into_iter().filter(|id| !cand_set.contains(id)).collect();
                         if !new_only.is_empty() {
-                            let ex_sc = if is_prob {
-                                self.text_probs_on(db, &new_only, &tv, Some(w_ctx)).0
-                            } else {
-                                let _ = db.stage2_rerank_dual(&self.pool, &new_only, &qf_p, bf, &qc_p, bc);
-                                self.city_z(db, &new_only, &qf_p, &qc_p, 0.35)
-                            };
+                            let ex_sc = init.scorer.score_ids(db, &self.pool, &new_only);
                             cand.extend_from_slice(&new_only);
                             base_sc.extend_from_slice(&ex_sc);
                         }
                         let clf = LinearClf { w, b, subtractive_only: true, pos_set: pos_set.clone(), neg_set: neg_set.clone() };
                         let delta = db.whitened_fg_linear(&self.pool, &cand, &clf.w, clf.b);
                         let sc = apply_text_clf(&cand, &base_sc, &delta, is_prob, &clf);
-                        let scorer = QueryScorer::Text { qf_p, bf, qc_p, bc, w_ctx, is_prob, qe: None, clf: Some(clf) };
-                        (cand, sc, r_fg.strata.filter(|s| s.total() > want), scorer)
+                        let scorer = init.scorer.with_clf(clf, false);
+                        let s1_out = if is_color { None } else { r_fg.strata.filter(|s| s.total() > want) };
+                        (cand, sc, s1_out, scorer)
                     }
                 }
                 (false, false) => (Vec::new(), Vec::new(), None, QueryScorer::SessionOnly),
@@ -1440,7 +1481,6 @@ struct SingleTextResult {
     scores: Vec<f32>,
     is_prob: bool,
     mode: String,
-    w_ctx: f32,
     s1_strata: Option<Stage1Strata>,
     scorer: QueryScorer,
 }

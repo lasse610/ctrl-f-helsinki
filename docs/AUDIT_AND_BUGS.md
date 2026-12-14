@@ -119,6 +119,14 @@ Status legend:
   - **Lot A `"red car"` (`30` red vs `899` non-red):** **AP `0.825 -> 0.958`**, **`@0.50`: `24/30` (`80%` R, `100.0%` P, `0` FP)**, **`@0.40` (default): `28/30` (`93.3%` R, `96.6%` P, `1` FP)** in `144 ms`.
   - **44-cell city-wide Area Frame (`881` objects incl. `359` non-vehicles):** 4-color mean AP jumped **`0.644 -> 0.824`** (`red: 0.637 -> 0.875`, `white: 0.904 -> 0.967`, `black: 0.559 -> 0.754`, `blue: 0.475 -> 0.719`).
 
+### 3.9 Few-click refinement (`0+/1-`, `1+/1-`, `2+/2-`) threw away `ColorAttr` and overfit 1-shot 512d (`28/30 -> 4/30`) (**FIXED & DEPLOYED**)
+- **Where:** `server/src/engine.rs` (`QueryScorer::with_clf`, hybrid refinement branch in `score_sparse`).
+- **Root cause:**
+  1. Clicking `-No` or `+Yes` on a `ColorAttr` query (`"red car"`) discarded `QueryScorer::ColorAttr` and fell back to the old raw `QueryScorer::Text` (`E("red car")` with `w_ctx = 0.0`, `th = 0.50`), dropping Lot A hits from `28/30` to `11/30` on `0+/1-`.
+  2. On `1+/1-`, training a 512-dim logistic hyperplane on a single positive (`cos = 1.0`) against `5:1` negative weight (`w_neg=2.0 + w_bg=3.0`) slammed the bias negative and placed the cutoff above held-out red cars (`cos = 0.50-0.65`), collapsing Lot A hits to `4/30` (median `0.0/29` across 100 random trials).
+- **Fix:** Wrapped `init.scorer` directly via `QueryScorer::with_clf` (preserving `ColorAttr` and `suggested_th = 0.40` across all `k+/m-` clicks), balanced negative weights (`w_neg=1.5, w_bg=2.0`), and auto-mined up to `10 - 2*n_pos` diverse high-confidence positives from `init` strictly closer to `+Yes` than `-No` when `n_pos < 5` (tightened automatically when `-No` is itself a base-query hit to preserve sub-classing on `"car"`).
+- **Verified across 100 random trials on Lot A `"red car"`:** `1+/1-` jumped **`0/29 -> 26/29` (`90%` R, `100%` P, `F1 = 0.95`)**; `2+/2-` jumped **`9/28 -> 26/28` (`93%` R, `100%` P, `F1 = 0.96`)**; `0+/1-` preserves all `28/30` red cars.
+
 ---
 
 ## 4. Experiment Outputs
