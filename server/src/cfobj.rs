@@ -28,11 +28,14 @@ pub const GRID_N: usize = 256;
 pub const POLY_PTS: usize = 16;
 pub const NUM_STRATA: usize = 4;
 pub const RESERVOIR_CAP: usize = 256;
-/// Ridge regularization for PCA-512 foreground whitening (`v_fg[d] / sqrt(eig_fg[d] + WHITEN_RIDGE)`).
+/// Ridge for `Σ^(-1/2)` foreground whitening (`v_fg[d] / sqrt(eig_fg[d] + r)`) used by refinement classifiers.
 /// Production `metro-5cm-v3.cfobj` has `eig_fg[0] = 0.0394`, `eig_fg[15] = 0.0020`, `eig_fg[511] = 1e-5`.
 /// At `0.002` (`15/512` eigenvalues above ridge, `4.54x` scale ratio), dominant class/lighting axes are
-/// properly suppressed without amplifying tail noise (`+0.059 AP` and `+26 pt P@0.5` on 300 red-car trials).
-pub const WHITEN_RIDGE: f32 = 0.002;
+/// suppressed without amplifying tail noise (`+0.059 AP` and `+26 pt P@0.5` on 300 red-car trials).
+pub const WHITEN_SQRT_RIDGE: f32 = 0.002;
+/// Ridge for `Σ^(-1)` inverse-covariance whitening (`v[d] / (eig[d] + r)`) used by QE and visual centroids
+/// (squared denominator needs a larger ridge than `Σ^(-1/2)` to avoid amplifying tail PCA components).
+pub const WHITEN_INV_RIDGE: f32 = 0.015;
 
 /// Exact population counts + provably uniform without-replacement reservoir samples
 /// collected in a single pass during Stage-1 SIMD scan (zero extra RAM/NVMe reads).
@@ -626,14 +629,14 @@ impl CfObj {
         out
     }
 
-    /// Whitened, L2-normalized `PCA-512` foreground vector (`v_fg[d] / sqrt(eig_fg[d] + WHITEN_RIDGE)`).
+    /// Whitened, L2-normalized `PCA-512` foreground vector (`v_fg[d] / sqrt(eig_fg[d] + WHITEN_SQRT_RIDGE)`).
     pub fn whitened_fg_unit(&self, id: usize) -> [f32; PCA_DIMS] {
         let rec = &self.pca_records()[id];
         let eig = self.eig_fg();
         let mut out = [0.0f32; PCA_DIMS];
         let mut norm2 = 0.0f32;
         for d in 0..PCA_DIMS {
-            let v = (rec.fg_q[d] as f32) / (eig[d] + WHITEN_RIDGE).sqrt();
+            let v = (rec.fg_q[d] as f32) / (eig[d] + WHITEN_SQRT_RIDGE).sqrt();
             out[d] = v;
             norm2 += v * v;
         }
@@ -659,7 +662,7 @@ impl CfObj {
         let mut inv_eig = [0.0f32; PCA_DIMS];
         let mut w_eff = [0.0f32; PCA_DIMS];
         for d in 0..PCA_DIMS {
-            let ie = 1.0 / (eig[d] + WHITEN_RIDGE);
+            let ie = 1.0 / (eig[d] + WHITEN_SQRT_RIDGE);
             inv_eig[d] = ie;
             w_eff[d] = w[d] * ie.sqrt();
         }

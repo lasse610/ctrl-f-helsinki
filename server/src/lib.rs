@@ -7,4 +7,6 @@ pub mod http;
 pub mod media;
 pub mod mmap;
 pub mod pool;
+pub mod refine;
+pub mod scorer;
 pub mod wire;

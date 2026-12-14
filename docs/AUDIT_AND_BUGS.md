@@ -11,9 +11,9 @@ Status legend:
 ## 1. Evaluation & Measurement Harness Bugs
 
 ### 1.1 Annotation viewer rendered upsampled 15 cm tiles instead of native 5 cm pixels (**FIXED**)
-- **Where:** `tools/area_frame_audit.py` (original `render_cell_png`), `pipeline/pack_cftil.py:3`.
+- **Where:** `eval/area_frame_audit.py` (original `render_cell_png`), `pipeline/pack_cftil.py:3`.
 - **Root cause:** WebMercator `z=19` at `60.2 deg N` has native ground resolution `156543.03 * cos(60.2 deg) / 2^19 = 14.84 cm/px`. Upscaling `z=19` `.cftil` tiles `3x` to `1200x1200` showed the human annotator coarser imagery than SAM2 ran on (`5.0 cm/px`), disproportionately hurting dark and shadowed vehicles.
-- **Fix:** Switched `tools/area_frame_audit.py` to fetch native `5.0 cm/px` `EPSG:3067` `1200x1200` (`60x60 m`) WMS crops matching each cell's exact `.cfobj` provenance (`Ortoilmakuva_2026_5cm` on `kartta.hel.fi` or `historia:orto_2023` on `gis.vantaa.fi`), cached locally in `data/eval/wms5cm_cache/`, with a `W` toggle to compare against `.cftil` tiles for spotting date mismatches.
+- **Fix:** Switched `eval/area_frame_audit.py` to fetch native `5.0 cm/px` `EPSG:3067` `1200x1200` (`60x60 m`) WMS crops matching each cell's exact `.cfobj` provenance (`Ortoilmakuva_2026_5cm` on `kartta.hel.fi` or `historia:orto_2023` on `gis.vantaa.fi`), cached locally in `data/eval/wms5cm_cache/`, with a `W` toggle to compare against `.cftil` tiles for spotting date mismatches.
 
 ### 1.2 Manifest polygons mirrored vertically (**FIXED**)
 - **Where:** `server/src/bin/area_frame_sample.rs:523` vs `server/src/engine.rs:1349-1360`.
@@ -26,7 +26,7 @@ Status legend:
 - **Fix:** Replaced heuristic with exact point-in-polygon provenance against `specs/helsinki_border.json` and `specs/vantaa_border.json` (`wms_source`: `helsinki_2026` vs `vantaa_2023`). Verified on `9882_167088`: on native Vantaa 2023 5 cm WMS, every previously "empty asphalt" SAM2 mask aligns with a real 2023 vehicle.
 
 ### 1.4 Blindness leaks & silent save durability gaps (**FIXED**)
-- **Where:** `tools/area_frame_audit.py`.
+- **Where:** `eval/area_frame_audit.py`.
 - **Root cause:**
   1. Stratum labels (`H0..H3`) were visible while counting, leaking predicted car density.
   2. Points remained editable after revealing SAM2 masks, with no lock or audit trail.
@@ -34,11 +34,11 @@ Status legend:
 - **Fix:** Hidden stratum tags (`?`) on unfinished cells, locked editing after SAM2 reveal (explicit `Unlock Edit` sets `edited_after_reveal: true`), serialized `keepalive` save queue with synchronous `localStorage` mirror + visible `Saved` status pill, and added Tab 2 (`Adjudicate Disagreements`) covering all `56` disagreements (`36` unmatched high-score masks + `20` unmatched clicks).
 
 ### 1.5 Unweighted pooled metrics & `H0` `car_30` zero-variance artefact (**FIXED**)
-- **Where:** `tools/area_frame_audit.py` stats dashboard & initial 48-cell analysis.
+- **Where:** `eval/area_frame_audit.py` stats dashboard & initial 48-cell analysis.
 - **Root cause:**
   1. Pooled recall (`96.1%`) over-weighted `H3` (`68%` of clicks for `~10%` of city vehicles). Exact design-weighted SAM2 recall is **`94.7%`** (stratified cluster bootstrap 95% CI `[90.1%, 98.1%]`), and design-weighted shadow share is **`24.0%`** (vs `9.4%` pooled).
   2. The apparent CI collapse from `Diff(car_50)` (`268,883 +/- 96,728`) to `Diff(car_30)` (`238,743 +/- 66,545`) and `Ratio(car_30)` (`216,731`) was a single-cell artefact: the one `H0` cell containing a car (`9785_166772`) also had `car_30 = 1`, setting all 12 `H0` residuals to `0` (`var_H0 = 0`) and over-drawing `car_30` by `1.235x`.
-- **Fix:** Added exact design-weighted recall + stratified cluster bootstrap CIs to `tools/area_frame_audit.py`, and adopted the honest `~269k +/- 97k` interval as the current 48-cell baseline until `H0`/`H1` allocation is expanded (Neyman optimal shares: `H0 34.3%`, `H1 47.5%`, `H2 14.0%`, `H3 4.1%`).
+- **Fix:** Added exact design-weighted recall + stratified cluster bootstrap CIs to `eval/area_frame_audit.py`, and adopted the honest `~269k +/- 97k` interval as the current 48-cell baseline until `H0`/`H1` allocation is expanded (Neyman optimal shares: `H0 34.3%`, `H1 47.5%`, `H2 14.0%`, `H3 4.1%`).
 
 ---
 
@@ -68,7 +68,7 @@ Status legend:
 
 ### 2.5 Dark/black cars collapse on `V_fg` (`median = 0.120` vs `0.454` for white) (**DIAGNOSED — ABLATED**)
 - **Where:** `pipeline/index.py:406` (`bg_dim = GaussianBlur(5) * 0.28 + 18.0`), `server/src/engine.rs:1401`.
-- **Evidence & ablation result (see Section 4.1):** On `tools/ablate_fg_crop.py` (`865` objects, native 5 cm WMS), both aggressive dark-dimming (`dim28`: `"black"` AP `0.320`, `"red"` AP `0.597`) and flat cutout masking (`local_mean`: `"black"` AP `0.309`) crush dark vehicles. Gentler background suppression (`light_dim60` / `blur_only`) improves `"black"` AP by `+0.21` (`0.532`), `"red"` AP by `+0.23` (`0.828`), `"white"` AP to `0.939`, and `P@90%R` by `+10` pts (`0.846`) while keeping bleed at `3.7%` (vs `9.1%` for unmasked `ctx_145`). Note: full-resolution SAM2 masks in production `metro-5cm-v3.cfobj` already achieve `AP = 0.9391` and `P@90%R = 0.882` once the 2 date-mismatch cells are excluded.
+- **Evidence & ablation result (see Section 4.1):** On `eval/ablate_fg_crop.py` (`865` objects, native 5 cm WMS), both aggressive dark-dimming (`dim28`: `"black"` AP `0.320`, `"red"` AP `0.597`) and flat cutout masking (`local_mean`: `"black"` AP `0.309`) crush dark vehicles. Gentler background suppression (`light_dim60` / `blur_only`) improves `"black"` AP by `+0.21` (`0.532`), `"red"` AP by `+0.23` (`0.828`), `"white"` AP to `0.939`, and `P@90%R` by `+10` pts (`0.846`) while keeping bleed at `3.7%` (vs `9.1%` for unmasked `ctx_145`). Note: full-resolution SAM2 masks in production `metro-5cm-v3.cfobj` already achieve `AP = 0.9391` and `P@90%R = 0.882` once the 2 date-mismatch cells are excluded.
 
 ---
 
@@ -96,9 +96,9 @@ Status legend:
 - **Fix:** Aligned Stage 1 `s1_base_w` to `0.40` and Stage 2 `apply_text_clf` to `P_base^0.35 * sigmoid(d)` (matching its docstring); replaced the weak visual gate with `sigmoid(1.5 * (z_fg - 2.5))` (`0.023` at `z = 0`, `0.001` at `z = -2`, `0.905` at `z = 4`, mirrored in Stage 1 via `(0.60 / sd_f, -1.50)`). Covered by new unit tests (`visual_clf_gate_suppresses_non_matches_and_keeps_high_z_hits`).
 
 ### 3.5 PCA "whitening" was a 1.60x near-no-op on production (**FIXED**)
-- **Where:** `server/src/cfobj.rs` (`WHITEN_RIDGE`), `server/src/engine.rs`.
+- **Where:** `server/src/cfobj.rs` (`WHITEN_SQRT_RIDGE`, `WHITEN_INV_RIDGE`), `server/src/refine.rs`.
 - **Root cause:** On production `metro-5cm-v3.cfobj`, `max(eig_fg) = 0.03939` and only `1/512` eigenvalues exceeded the hardcoded `0.025` ridge (`1.60x` scale ratio).
-- **Fix:** Replaced hardcoded `0.025` across all 4 call sites with shared `pub const WHITEN_RIDGE: f32 = 0.002` (`15/512` eigenvalues above ridge, `4.54x` scale ratio). Verified across **300 random `5+/5-` trials on Lot A**: red-car (`3%` prevalence) **AP jumped `0.900 -> 0.959`** (`p10: 0.73 -> 0.86`), **P@0.5 jumped `0.69 -> 0.95`** (`p10: 0.36 -> 0.79`, `+43` pts!), and **F1 jumped `0.75 -> 0.87`** (`p10: 0.50 -> 0.71`).
+- **Fix:** Replaced hardcoded `0.025` across all 4 call sites with shared `pub const WHITEN_SQRT_RIDGE: f32 = 0.002` (`15/512` eigenvalues above ridge, `4.54x` scale ratio; alongside `WHITEN_INV_RIDGE = 0.015` for `Σ^-1` QE/visual prototypes). Verified across **300 random `5+/5-` trials on Lot A**: red-car (`3%` prevalence) **AP jumped `0.900 -> 0.959`** (`p10: 0.73 -> 0.86`), **P@0.5 jumped `0.69 -> 0.95`** (`p10: 0.36 -> 0.79`, `+43` pts!), and **F1 jumped `0.75 -> 0.87`** (`p10: 0.50 -> 0.71`).
 
 ### 3.6 Dense-class background-negative contamination in semi-supervised refinement (**FIXED**)
 - **Where:** `server/src/engine.rs` (`collect_background_vecs`).
@@ -131,7 +131,7 @@ Status legend:
 
 ## 4. Experiment Outputs
 
-### 4.1 SigLIP 2 `V_fg` Crop Ablation (`tools/ablate_fg_crop.py`, completed on Apple MPS)
+### 4.1 SigLIP 2 `V_fg` Crop Ablation (`eval/ablate_fg_crop.py`, completed on Apple MPS)
 Evaluated `google/siglip2-large-patch16-256` (`logit_scale=108.188`, `logit_bias=-16.344`, dual `0 + 90 deg` crops) across all `865` in-cell objects (`490` vehicles, `375` non-vehicles) from the `46` non-mismatched audited cells on native `5.0 cm/px` WMS imagery:
 
 | Crop Variant | `"car"` AP | P@90%R | P@95%R | `black_sun` med | `"red"` AP | `"white"` AP | `"black"` AP | `"blue"` AP | Non-veh bleed `>=0.30` |
