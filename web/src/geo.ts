@@ -4,6 +4,13 @@ import type { Camera, LonLat, PlaceLabel, StarterQuery } from './types.js';
 
 export const MIN_ZOOM = 10.6;
 export const MAX_ZOOM = 20.0;
+export const MOBILE_MAX_WIDTH = 640;
+export const VIEW_MATCH_MIN_ZOOM = 14.5;
+export const HOVER_POLY_MIN_ZOOM = 17.6;
+
+export function isMobileViewport(): boolean {
+  return window.innerWidth <= MOBILE_MAX_WIDTH;
+}
 
 /** Convert WGS84 `(lon, lat)` to normalized Web Mercator `[0..1, 0..1]`. */
 export function lonLatToMerc(lon: number, lat: number): [number, number] {
@@ -144,10 +151,9 @@ export const PLACES: readonly PlaceLabel[] = [
 ];
 
 export const STARTERS: readonly StarterQuery[] = [
+  { label: 'red car', q: 'red car', fly: [24.8073, 60.3699, 17.8] },
   { label: 'airplane', q: 'airplane', fly: [24.9575, 60.3145, 16.4] },
-  { label: 'bright red car', q: 'bright red car', fly: [24.8066, 60.3699, 18.2] },
-  { label: 'backyard trampoline', q: 'round black backyard trampoline' },
   { label: 'boat near pier', q: 'boat near pier', fly: [24.8325, 60.1717, 17.6] },
-  { label: 'tennis -clay', q: 'tennis court -red clay' },
+  { label: 'tennis court -red clay', q: 'tennis court -red clay' },
   { label: 'rare objects', rare: true },
 ];

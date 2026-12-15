@@ -322,25 +322,22 @@ fn route(st: &AppState, req: &Request) -> Response {
             Response::json(wire::serialize_search(&resp))
         };
     }
-    if p == "/view_matches" {
+    if p == "/view_matches_bin" || p == "/view_matches" {
         let t0 = Instant::now();
         let sid = req.get("sid").unwrap_or("");
         let (Some(l0), Some(a0), Some(l1), Some(a1)) = (req.get_f64("lon0"), req.get_f64("lat0"), req.get_f64("lon1"), req.get_f64("lat1")) else {
-            return Response::status(400, "{}");
+            return if p == "/view_matches_bin" {
+                Response::status(400, "")
+            } else {
+                Response::status(400, "{}")
+            };
         };
         let items = st.engine.view_matches(sid, l0, a0, l1, a1, req.get_f32("th"));
-        return Response::json(wire::serialize_view_matches(&items, t0.elapsed().as_secs_f64() * 1000.0));
-    }
-    if p == "/sample_refine" {
-        let mut sid = req.get("sid").unwrap_or("").to_string();
-        if sid.is_empty() {
-            sid = st.engine.search(&wire::parse_search_req(req)).sid;
-        }
-        let mut seen = req.get_all_usize("seen");
-        seen.extend(req.get_all_usize("p"));
-        seen.extend(req.get_all_usize("n"));
-        let tiles = st.engine.sample_refine(&sid, &seen);
-        return Response::json(wire::serialize_refine_tiles(&tiles));
+        return if p == "/view_matches_bin" {
+            Response::cached("application/octet-stream", "no-store", wire::serialize_view_matches_bin(&items))
+        } else {
+            Response::json(wire::serialize_view_matches(&items, t0.elapsed().as_secs_f64() * 1000.0))
+        };
     }
     if p == "/count_init" {
         let mut sid = req.get("sid").unwrap_or("").to_string();

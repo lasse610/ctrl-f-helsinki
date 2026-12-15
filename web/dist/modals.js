@@ -1,8 +1,8 @@
 /**
- * Refine Search (interactive binary relevance training) and
  * Audited Count (Neyman-stratified city-wide object count estimator) modal + 2× loupe.
  */
-import { applyThumb, fetchCountDraw, fetchCountInit, fetchRefineTiles, getThumbUrl, prefetchThumbs, } from './api.js';
+import { applyThumb, fetchCountDraw, fetchCountInit, getThumbUrl, prefetchThumbs, } from './api.js';
+import { isMobileViewport } from './geo.js';
 /** Lanczos approximation of `ln(Gamma(z))` for overflow-free binomial tail probabilities at any `n`. */
 function lnGamma(z) {
     const cof = [
@@ -80,38 +80,65 @@ function clopperPearson(k, n, alpha = 0.05) {
 function el(id) {
     return document.getElementById(id);
 }
-export class AuditModal {
+/** Interleave samples round-robin across strata so every mini-batch covers all confidence bands. */
+function interleaveByStratum(items, strataNames) {
+    const buckets = new Map();
+    for (const name of strataNames)
+        buckets.set(name, []);
+    for (const item of items) {
+        const b = buckets.get(item.stratum);
+        if (b)
+            b.push(item);
+        else
+            buckets.set(item.stratum, [item]);
+    }
+    const out = [];
+    let added = true;
+    while (added) {
+        added = false;
+        for (const b of buckets.values()) {
+            const next = b.shift();
+            if (next) {
+                out.push(next);
+                added = true;
+            }
+        }
+    }
+    return out;
+}
+export class CountModal {
     cb;
     modalEl = el('modal');
-    tabCnt = el('tabCnt');
-    tabRef = el('tabRef');
-    paneCnt = el('paneCnt');
-    paneRef = el('paneRef');
     loupeEl = el('loupe');
     loupeImg = el('loupeImg');
-    refTiles = [];
-    refSeen = new Set();
     cntSession = null;
-    cntPrevCount = 0;
-    cntFilter = null;
+    committed = [];
+    pending = [];
+    queue = [];
+    roundNum = 1;
+    advancing = false;
+    sessionGen = 0;
+    prefetchPromise = null;
     constructor(cb) {
         this.cb = cb;
-        this.tabCnt.onclick = () => this.open('cnt');
-        this.tabRef.onclick = () => this.open('ref');
         el('mclose').onclick = () => this.close();
         this.modalEl.onclick = (e) => {
             if (e.target === this.modalEl)
                 this.close();
         };
-        el('refAllYes').onclick = () => {
-            for (const t of this.refTiles)
-                t.state = 1;
-            this.renderRefine();
-        };
-        el('refApply').onclick = () => void this.applyRefine(false);
-        el('refApplyMore').onclick = () => void this.applyRefine(true);
-        el('cntMore').onclick = () => void this.drawMoreCount();
+        el('cntNext').onclick = () => void this.commitRoundAndAdvance();
         el('cntCopy').onclick = () => this.copyCountSummary();
+        window.addEventListener('keydown', (e) => {
+            if (!this.isOpen() || e.key !== 'Enter')
+                return;
+            if (this.pending.length === 0 || this.advancing)
+                return;
+            e.preventDefault();
+            void this.commitRoundAndAdvance();
+        });
+    }
+    batchSize() {
+        return isMobileViewport() ? 4 : 8;
     }
     isOpen() {
         return this.modalEl.classList.contains('open');
@@ -121,24 +148,25 @@ export class AuditModal {
         this.hideLoupe();
     }
     resetSession() {
+        this.sessionGen++;
         this.cntSession = null;
-        this.cntPrevCount = 0;
-        this.cntFilter = null;
+        this.committed = [];
+        this.pending = [];
+        this.queue = [];
+        this.roundNum = 1;
+        this.advancing = false;
+        this.prefetchPromise = null;
     }
-    open(tab) {
+    open() {
         if (!this.cb.hasActiveSearch()) {
             this.cb.onToast('Run a search first');
             return;
         }
+        const q = this.cb.getQuery();
+        const label = q.rare ? 'rare objects' : q.text.trim();
+        el('mtitle').textContent = label ? `Count "${label}" in Helsinki` : 'Count in Helsinki';
         this.modalEl.classList.add('open');
-        this.tabCnt.classList.toggle('on', tab === 'cnt');
-        this.tabRef.classList.toggle('on', tab === 'ref');
-        this.paneCnt.classList.toggle('on', tab === 'cnt');
-        this.paneRef.classList.toggle('on', tab === 'ref');
-        if (tab === 'ref') {
-            void this.loadRefineBatch();
-        }
-        else if (!this.cntSession) {
+        if (!this.cntSession) {
             void this.startCountSession();
         }
         else {
@@ -159,88 +187,36 @@ export class AuditModal {
     hideLoupe() {
         this.loupeEl.style.display = 'none';
     }
-    async loadRefineBatch() {
-        const grid = el('refGrid');
-        grid.innerHTML = '<div class="muted" style="padding:20px">Sampling diverse candidates…</div>';
-        const tiles = await fetchRefineTiles(this.cb.getSid(), this.cb.getQuery(), [...this.refSeen]);
-        this.refTiles = tiles;
-        await prefetchThumbs(tiles.map((t) => t.id));
-        this.renderRefine();
-    }
-    renderRefine() {
-        const grid = el('refGrid');
-        grid.innerHTML = '';
-        let yes = 0;
-        let no = 0;
-        for (const tile of this.refTiles) {
-            if (tile.state === 1)
-                yes++;
-            else
-                no++;
-            const card = document.createElement('div');
-            card.className = 'tcard' + (tile.state === 1 ? ' yes' : '');
-            const img = document.createElement('img');
-            img.alt = '';
-            applyThumb(img, tile.id);
-            const mag = document.createElement('div');
-            mag.className = 'mag';
-            mag.textContent = '🔍';
-            mag.onmouseenter = (e) => this.showLoupe(tile.id, e);
-            mag.onmousemove = (e) => this.moveLoupe(e);
-            mag.onmouseleave = () => this.hideLoupe();
-            const pill = document.createElement('div');
-            pill.className = 'pill';
-            pill.textContent = tile.state === 1 ? '✓' : '—';
-            const meta = document.createElement('div');
-            meta.className = 'tmeta';
-            const sSpan = document.createElement('span');
-            sSpan.textContent =
-                tile.prob !== null ? `${Math.round(tile.prob * 100)}%` : `${tile.score.toFixed(1)}σ`;
-            const aSpan = document.createElement('span');
-            aSpan.textContent = `${Math.round(tile.area)} m²`;
-            meta.append(sSpan, aSpan);
-            card.append(img, mag, pill, meta);
-            card.onclick = () => {
-                tile.state = tile.state === 1 ? 0 : 1;
-                this.renderRefine();
-            };
-            grid.appendChild(card);
-        }
-        el('refReady').textContent = `${yes} YES · ${no} NO`;
-    }
-    async applyRefine(keepTraining) {
-        const pos = [];
-        const neg = [];
-        for (const t of this.refTiles) {
-            this.refSeen.add(t.id);
-            if (t.state === 1)
-                pos.push(t.id);
-            else
-                neg.push(t.id);
-        }
-        this.resetSession();
-        await this.cb.onApplyFeedback(pos, neg);
-        if (keepTraining) {
-            await this.loadRefineBatch();
-        }
-        else {
-            this.close();
-            this.cb.onToast(`Refined with +${pos.length} / −${neg.length}`);
-        }
-    }
     async startCountSession() {
-        el('cntNewGrid').innerHTML =
-            '<div class="muted" style="padding:20px">Drawing Neyman-stratified sample…</div>';
-        el('cntOldWrap').style.display = 'none';
+        const gen = ++this.sessionGen;
+        el('cbig').textContent = '—';
+        el('cbig').classList.add('idle');
+        el('cstatus').textContent = 'Sampling Helsinki…';
+        el('cci').textContent = 'Picking random objects across confidence bands…';
+        el('cntGrid').innerHTML =
+            '<div class="muted" style="padding:20px">Loading sample photos…</div>';
+        el('cntCopy').disabled = true;
+        el('cntNext').disabled = true;
+        el('cntDetails').open = false;
         const sess = await fetchCountInit(this.cb.getSid(), this.cb.getQuery());
+        if (gen !== this.sessionGen)
+            return;
         if (!sess) {
-            this.cb.onToast('Could not initialize count session');
+            this.cb.onToast('Could not start count — please retry');
             return;
         }
         this.cntSession = sess;
-        this.cntPrevCount = 0;
-        this.cntFilter = null;
-        await prefetchThumbs(sess.drawn.map((d) => d.id));
+        this.committed = [];
+        this.roundNum = 1;
+        this.advancing = false;
+        this.prefetchPromise = null;
+        this.queue = interleaveByStratum(sess.drawn, sess.strata.map((s) => s.name));
+        this.pending = this.queue.splice(0, this.batchSize());
+        await prefetchThumbs(this.pending.map((d) => d.id));
+        if (gen !== this.sessionGen)
+            return;
+        // Pre-warm upcoming round thumbnails silently in the background.
+        void prefetchThumbs(this.queue.slice(0, this.batchSize() * 2).map((d) => d.id));
         this.renderCount();
     }
     computeEstimate() {
@@ -253,7 +229,7 @@ export class AuditModal {
         let poolTotal = 0;
         const rows = [];
         for (const st of sess.strata) {
-            const samples = sess.drawn.filter((d) => d.stratum === st.name);
+            const samples = this.committed.filter((d) => d.stratum === st.name);
             const n = samples.length;
             const k = samples.reduce((acc, d) => acc + d.hit, 0);
             const p = n > 0 ? k / n : 0;
@@ -290,7 +266,7 @@ export class AuditModal {
         const hi = Math.min(poolTotal, total + Math.sqrt(errHi2));
         return { total, lo, hi, halfWidth: 0.5 * (hi - lo), poolTotal, rows };
     }
-    renderCount() {
+    renderHeaderAndButtons() {
         const sess = this.cntSession;
         if (!sess)
             return;
@@ -301,70 +277,86 @@ export class AuditModal {
         const halfVal = Math.round(est.halfWidth);
         const relPct = totalVal > 0 ? Math.round((100 * halfVal) / totalVal) : 0;
         const poolN = sess.pool_total ?? est.poolTotal;
-        const poolDesc = sess.pool_kind === 'stage1'
-            ? `${poolN.toLocaleString()} Stage-1 proposals`
-            : `${poolN.toLocaleString()} deduplicated candidates`;
-        el('cbig').textContent =
-            totalVal === 0 && hi > 0
-                ? `0 [0–${hi.toLocaleString()}]`
-                : `${totalVal.toLocaleString()} [${lo.toLocaleString()}–${hi.toLocaleString()}]`;
+        const q = this.cb.getQuery();
+        const label = q.rare ? 'rare object' : q.text.trim();
+        const cbig = el('cbig');
         const cstatus = el('cstatus');
-        cstatus.textContent =
-            totalVal === 0
-                ? 'Tap true matches below'
-                : relPct <= 15
-                    ? `±${relPct}% · Ready`
-                    : `±${relPct}%`;
+        const cci = el('cci');
+        if (this.committed.length === 0) {
+            cbig.textContent = '—';
+            cbig.classList.add('idle');
+            cstatus.textContent = label ? `Tap every real "${label}"` : 'Tap every real match';
+            cci.textContent = `Round 1 · sampled from ${poolN.toLocaleString()} candidates across Helsinki`;
+        }
+        else {
+            cbig.classList.remove('idle');
+            cbig.textContent = totalVal > 0 ? `~${totalVal.toLocaleString()}` : '0';
+            cstatus.textContent = `95% range: ${lo.toLocaleString()}–${hi.toLocaleString()}`;
+            const marginPart = totalVal > 0
+                ? relPct <= 15
+                    ? ` · ±${relPct}% · tight estimate`
+                    : ` · ±${relPct}% margin`
+                : '';
+            const roundPart = this.pending.length > 0 ? `Round ${this.roundNum} · ` : 'All checked · ';
+            cci.textContent = `${roundPart}${this.committed.length} checked${marginPart}`;
+        }
         const tailNote = sess.is_prob === false
-            ? 'lower bound; excludes lower-z tail & unmasked objects'
-            : 'lower bound; excludes <12% tail & unmasked objects';
-        el('cci').textContent =
-            `95% exact CI [${lo.toLocaleString()}, ${hi.toLocaleString()}] · ${sess.drawn.length} audited of ${poolDesc} (${tailNote})`;
-        // Build stratum breakdown table safely via DOM APIs.
+            ? 'Lower bound: excludes the lowest-score tail and unsegmented objects.'
+            : 'Lower bound: excludes candidates below 12% confidence and unsegmented objects.';
+        el('cntNote').textContent =
+            `Exact Clopper–Pearson 95% CI (MOVER) over ${poolN.toLocaleString()} candidates. ${tailNote}`;
+        // Update breakdown table (committed samples only).
         const tbl = el('ctbl');
         tbl.innerHTML =
-            '<tr><th>Stratum</th><th>Pool</th><th>Audited</th><th>Precision</th><th>Est.</th><th>95% CI</th></tr>';
+            '<tr><th>Band</th><th>Pool</th><th>Hits</th><th>Rate</th><th>Est.</th><th>95% CI</th></tr>';
         for (const r of est.rows) {
             const tr = document.createElement('tr');
-            tr.className = 'srow' + (this.cntFilter === r.name ? ' sel' : '');
             const cells = [
                 r.label,
                 r.N.toLocaleString(),
                 `${r.k}/${r.n}`,
                 r.n ? `${Math.round(r.p * 100)}%` : '—',
-                Math.round(r.est).toLocaleString(),
-                `[${Math.round(r.lo).toLocaleString()}, ${Math.round(r.hi).toLocaleString()}]`,
+                r.n ? Math.round(r.est).toLocaleString() : '—',
+                r.n ? `${Math.round(r.lo).toLocaleString()}–${Math.round(r.hi).toLocaleString()}` : '—',
             ];
             for (let i = 0; i < cells.length; i++) {
                 const td = document.createElement('td');
                 td.textContent = cells[i];
-                if (i === 4) {
+                if (i === 4 && r.n > 0) {
                     td.style.color = 'var(--accent)';
                     td.style.fontWeight = '650';
                 }
                 tr.appendChild(td);
             }
-            tr.onclick = () => {
-                this.cntFilter = this.cntFilter === r.name ? null : r.name;
-                this.renderCount();
-            };
             tbl.appendChild(tr);
         }
-        const newItems = sess.drawn
-            .slice(this.cntPrevCount)
-            .filter((d) => !this.cntFilter || d.stratum === this.cntFilter);
-        const oldItems = sess.drawn
-            .slice(0, this.cntPrevCount)
-            .filter((d) => !this.cntFilter || d.stratum === this.cntFilter);
-        this.renderCountGrid(el('cntNewGrid'), newItems);
-        const oldWrap = el('cntOldWrap');
-        oldWrap.style.display = oldItems.length > 0 ? 'block' : 'none';
-        if (oldItems.length > 0)
-            this.renderCountGrid(el('cntOldGrid'), oldItems);
+        // Update footer buttons.
+        const copyBtn = el('cntCopy');
+        const nextBtn = el('cntNext');
+        copyBtn.disabled = this.committed.length === 0;
+        if (this.pending.length === 0) {
+            nextBtn.style.display = 'none';
+            copyBtn.classList.add('accent');
+        }
+        else {
+            nextBtn.style.display = '';
+            copyBtn.classList.remove('accent');
+            nextBtn.disabled = this.advancing;
+            const selCount = this.pending.reduce((acc, d) => acc + d.hit, 0);
+            nextBtn.textContent =
+                selCount > 0 ? `Next · ${selCount} of ${this.pending.length} →` : 'None of these →';
+        }
     }
-    renderCountGrid(container, items) {
-        container.innerHTML = '';
-        for (const d of items) {
+    renderCount() {
+        this.renderHeaderAndButtons();
+        const grid = el('cntGrid');
+        grid.innerHTML = '';
+        if (this.pending.length === 0) {
+            grid.innerHTML =
+                '<div class="cnt-done">All sampled candidates reviewed — tap <b>Copy result</b> below.</div>';
+            return;
+        }
+        for (const d of this.pending) {
             const card = document.createElement('div');
             card.className = 'tcard' + (d.hit === 1 ? ' yes' : '');
             const img = document.createElement('img');
@@ -378,7 +370,7 @@ export class AuditModal {
             mag.onmouseleave = () => this.hideLoupe();
             const pill = document.createElement('div');
             pill.className = 'pill';
-            pill.textContent = d.hit === 1 ? '✓' : d.stratum;
+            pill.textContent = d.hit === 1 ? '✓' : '';
             const meta = document.createElement('div');
             meta.className = 'tmeta';
             const sSpan = document.createElement('span');
@@ -389,13 +381,32 @@ export class AuditModal {
             meta.append(sSpan, aSpan);
             card.append(img, mag, pill, meta);
             card.onclick = () => {
+                if (this.advancing)
+                    return;
                 d.hit = d.hit === 1 ? 0 : 1;
-                this.renderCount();
+                card.classList.toggle('yes', d.hit === 1);
+                pill.textContent = d.hit === 1 ? '✓' : '';
+                this.renderHeaderAndButtons();
             };
-            container.appendChild(card);
+            grid.appendChild(card);
         }
     }
-    async drawMoreCount() {
+    hasRemainingOnServer() {
+        return Boolean(this.cntSession?.strata.some((s) => s.remaining > 0));
+    }
+    ensurePrefetch() {
+        if (this.prefetchPromise)
+            return this.prefetchPromise;
+        if (!this.cntSession || !this.hasRemainingOnServer())
+            return Promise.resolve();
+        const gen = this.sessionGen;
+        this.prefetchPromise = this.fetchMoreIntoQueue(gen).finally(() => {
+            if (gen === this.sessionGen)
+                this.prefetchPromise = null;
+        });
+        return this.prefetchPromise;
+    }
+    async fetchMoreIntoQueue(gen) {
         const sess = this.cntSession;
         if (!sess)
             return;
@@ -413,27 +424,59 @@ export class AuditModal {
                 left -= take;
             }
         }
-        if (Object.keys(alloc).length === 0) {
-            this.cb.onToast('All strata exhausted');
+        if (Object.keys(alloc).length === 0)
             return;
-        }
         const res = await fetchCountDraw(sess.sid, alloc);
-        if (!res) {
-            this.cb.onToast('Count session expired — reopen to restart');
+        if (gen !== this.sessionGen || !res)
             return;
-        }
-        this.cntPrevCount = sess.drawn.length;
-        sess.drawn.push(...res.drawn);
         for (const st of sess.strata) {
             if (st.name in res.remaining)
                 st.remaining = res.remaining[st.name];
         }
-        await prefetchThumbs(res.drawn.map((d) => d.id));
+        const interleaved = interleaveByStratum(res.drawn, sess.strata.map((s) => s.name));
+        this.queue.push(...interleaved);
+        void prefetchThumbs(interleaved.map((d) => d.id));
+    }
+    async commitRoundAndAdvance() {
+        if (this.advancing || !this.cntSession || this.pending.length === 0)
+            return;
+        const gen = this.sessionGen;
+        this.advancing = true;
+        this.hideLoupe();
+        const grid = el('cntGrid');
+        grid.classList.add('fading');
+        // Commit current round immediately so the live estimate tightens smoothly right away.
+        this.committed.push(...this.pending);
+        this.pending = [];
+        this.roundNum++;
+        this.renderHeaderAndButtons();
+        // Wait briefly for the fade-out animation while ensuring next round is ready.
+        const fadeDelay = new Promise((resolve) => window.setTimeout(resolve, 140));
+        const need = this.batchSize();
+        if (this.queue.length < need && this.hasRemainingOnServer()) {
+            await Promise.all([fadeDelay, this.ensurePrefetch()]);
+        }
+        else {
+            await fadeDelay;
+        }
+        if (gen !== this.sessionGen)
+            return;
+        this.pending = this.queue.splice(0, need);
+        this.advancing = false;
         this.renderCount();
+        // Trigger fade-in on next frame.
+        requestAnimationFrame(() => grid.classList.remove('fading'));
+        // Keep the upcoming queue warm in the background so future rounds are instant.
+        if (this.queue.length <= need && this.hasRemainingOnServer()) {
+            void this.ensurePrefetch();
+        }
+        else if (this.queue.length > 0) {
+            void prefetchThumbs(this.queue.slice(0, need).map((d) => d.id));
+        }
     }
     copyCountSummary() {
         const sess = this.cntSession;
-        if (!sess)
+        if (!sess || this.committed.length === 0)
             return;
         const est = this.computeEstimate();
         const total = Math.round(est.total);
@@ -442,9 +485,9 @@ export class AuditModal {
         const poolN = sess.pool_total ?? est.poolTotal;
         const summary = `Ctrl+F Helsinki · "${sess.query || 'visual query'}": ` +
             `${total.toLocaleString()} (95% exact CI [${lo.toLocaleString()}, ${hi.toLocaleString()}], ` +
-            `${sess.drawn.length} audited among ${poolN.toLocaleString()} candidates ≥12%; lower bound over 564.1 km²)`;
+            `${this.committed.length} audited among ${poolN.toLocaleString()} candidates ≥12%; lower bound over 564.1 km²)`;
         void navigator.clipboard?.writeText(summary).catch(() => { });
         this.close();
-        this.cb.onToast('Copied audited count to clipboard');
+        this.cb.onToast('Copied count to clipboard');
     }
 }

@@ -40,8 +40,15 @@ export class CameraController {
   private dragLastY = 0;
 
   private pinchDist = 0;
+  private pinchCx = 0;
+  private pinchCy = 0;
+  private touchStartX = 0;
+  private touchStartY = 0;
   private touchLastX = 0;
   private touchLastY = 0;
+  private touchMoved = false;
+  private wasPinching = false;
+  private lastTouchAt = -1e9;
 
   constructor(
     public readonly cam: Camera,
@@ -51,6 +58,10 @@ export class CameraController {
     this.zoomTarget = cam.zoom;
     this.bindPointerEvents();
     this.bindTouchEvents();
+  }
+
+  isFlying(): boolean {
+    return this.flyRaf !== 0;
   }
 
   stopAnimations(): void {
@@ -103,9 +114,9 @@ export class CameraController {
     this.stopAnimations();
     const endZ =
       targetZoom !== undefined ? Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, targetZoom)) : this.cam.zoom;
-    this.hooks.onBeforeFlyTo(lon, lat, endZ);
-
     const endLon = worldToLon(lonToWorld(lon, endZ) + this.hooks.getDrawerOffsetPx(), endZ);
+    this.hooks.onBeforeFlyTo(endLon, lat, endZ);
+
     const startLon = this.cam.lon;
     const startLat = this.cam.lat;
     const startZ = this.cam.zoom;
@@ -135,7 +146,7 @@ export class CameraController {
 
   private bindPointerEvents(): void {
     this.canvas.addEventListener('mousedown', (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || performance.now() - this.lastTouchAt < 600) return;
       this.stopAnimations();
       this.dragging = true;
       this.moved = false;
@@ -146,6 +157,7 @@ export class CameraController {
     });
 
     window.addEventListener('mousemove', (e) => {
+      if (performance.now() - this.lastTouchAt < 600) return;
       if (this.dragging) {
         const dx = e.clientX - this.dragLastX;
         const dy = e.clientY - this.dragLastY;
@@ -162,7 +174,7 @@ export class CameraController {
     });
 
     window.addEventListener('mouseup', (e) => {
-      if (!this.dragging) return;
+      if (performance.now() - this.lastTouchAt < 600 || !this.dragging) return;
       this.dragging = false;
       this.canvas.classList.remove('drag');
       if (this.moved) this.hooks.onIdle();
@@ -189,15 +201,24 @@ export class CameraController {
     this.canvas.addEventListener(
       'touchstart',
       (e) => {
+        this.lastTouchAt = performance.now();
         this.stopAnimations();
+        this.hooks.onDragStart();
         if (e.touches.length === 1) {
-          this.touchLastX = e.touches[0].clientX;
-          this.touchLastY = e.touches[0].clientY;
-        } else if (e.touches.length === 2) {
+          this.touchStartX = this.touchLastX = e.touches[0].clientX;
+          this.touchStartY = this.touchLastY = e.touches[0].clientY;
+          this.touchMoved = false;
+          this.wasPinching = false;
+          this.pinchDist = 0;
+        } else if (e.touches.length >= 2) {
           this.pinchDist = Math.hypot(
             e.touches[0].clientX - e.touches[1].clientX,
             e.touches[0].clientY - e.touches[1].clientY,
           );
+          this.pinchCx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          this.pinchCy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          this.wasPinching = true;
+          this.touchMoved = true;
         }
       },
       { passive: true },
@@ -206,34 +227,70 @@ export class CameraController {
     this.canvas.addEventListener(
       'touchmove',
       (e) => {
+        this.lastTouchAt = performance.now();
         e.preventDefault();
         if (e.touches.length === 1) {
-          const dx = e.touches[0].clientX - this.touchLastX;
-          const dy = e.touches[0].clientY - this.touchLastY;
-          this.touchLastX = e.touches[0].clientX;
-          this.touchLastY = e.touches[0].clientY;
+          const x = e.touches[0].clientX;
+          const y = e.touches[0].clientY;
+          const dx = x - this.touchLastX;
+          const dy = y - this.touchLastY;
+          this.touchLastX = x;
+          this.touchLastY = y;
+          if (Math.hypot(x - this.touchStartX, y - this.touchStartY) > 6) {
+            this.touchMoved = true;
+          }
           this.panBy(dx, dy);
           this.hooks.onMove();
-        } else if (e.touches.length === 2) {
+        } else if (e.touches.length >= 2) {
           const dist = Math.hypot(
             e.touches[0].clientX - e.touches[1].clientX,
             e.touches[0].clientY - e.touches[1].clientY,
           );
-          if (this.pinchDist > 0) {
-            const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-            const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          if (this.pinchDist > 4 && dist > 4) {
+            this.panBy(cx - this.pinchCx, cy - this.pinchCy);
             this.setZoomAround(this.cam.zoom + Math.log2(dist / this.pinchDist), cx, cy);
             this.hooks.onMove();
           }
           this.pinchDist = dist;
+          this.pinchCx = cx;
+          this.pinchCy = cy;
+          this.wasPinching = true;
+          this.touchMoved = true;
         }
       },
       { passive: false },
     );
 
-    this.canvas.addEventListener('touchend', () => {
+    const onTouchEnd = (e: TouchEvent) => {
+      this.lastTouchAt = performance.now();
+      if (e.touches.length === 1) {
+        // Re-anchor remaining finger so lifting 1 of 2 fingers never teleports the map.
+        this.touchLastX = e.touches[0].clientX;
+        this.touchLastY = e.touches[0].clientY;
+        this.pinchDist = 0;
+        return;
+      }
+      if (e.touches.length >= 2) {
+        this.pinchDist = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY,
+        );
+        this.pinchCx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        this.pinchCy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        return;
+      }
       this.pinchDist = 0;
-      this.hooks.onIdle();
-    });
+      if (!this.touchMoved && !this.wasPinching) {
+        this.hooks.onClick(this.touchStartX, this.touchStartY);
+      } else {
+        this.hooks.onIdle();
+      }
+      this.wasPinching = false;
+    };
+
+    this.canvas.addEventListener('touchend', onTouchEnd);
+    this.canvas.addEventListener('touchcancel', onTouchEnd);
   }
 }

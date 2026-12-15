@@ -2,15 +2,15 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>Ctrl+F Helsinki — Aerial Visual Search over 3.1M Objects</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Ctrl+F Helsinki — Aerial Visual Search over 2.9M Objects</title>
 <meta name="description" content="100% VLM-free, zero-GPU aerial visual search and object counting across 564.1 km² of Greater Helsinki at 5 cm/px.">
 <meta property="og:title" content="Ctrl+F Helsinki">
-<meta property="og:description" content="Search 3,098,958 pre-segmented 5 cm/px aerial objects across Greater Helsinki — zero GPU, zero VLM, 0-crate Rust server.">
+<meta property="og:description" content="Search 2,883,599 pre-segmented 5 cm/px aerial objects across Greater Helsinki — zero GPU, zero VLM, 0-crate Rust server.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://helsinki.lassetammela.fi">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23090c11'/%3E%3Ccircle cx='14' cy='14' r='7.5' fill='none' stroke='%233ee88b' stroke-width='2.6'/%3E%3Cpath d='M19.8 19.8L26 26' stroke='%233ee88b' stroke-width='2.8' stroke-linecap='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/web/v11/styles.css">
+<link rel="stylesheet" href="/web/v27/styles.css">
 </head>
 <body>
 <div id="mapwrap">
@@ -20,11 +20,17 @@
   <canvas id="glcv"></canvas>
 </div>
 
+<!-- 0. Top-Left Minimal Brand + Help Pill -->
+<div id="brandpill" class="glass">
+  <span class="btitle">Ctrl+F Helsinki</span>
+  <button id="btnHelp" class="iconbtn" title="How it works (?)">?</button>
+</div>
+
 <!-- 1. Floating Spotlight Search Bar -->
 <div id="cmdwrap">
   <div id="cmdbar" class="glass">
     <span class="kbadge">⌘F</span>
-    <input id="txt" type="text" placeholder="Find anything in Helsinki…" autofocus>
+    <input id="txt" type="text" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Find anything in Helsinki…">
     <div id="matchnav">
       <span id="matchpos">0</span>
       <button id="prevMatch" class="iconbtn" title="Previous (Shift+Enter)">▲</button>
@@ -41,6 +47,7 @@
       <span class="sepdot">·</span>
     </span>
     <span><b id="stInView" style="color:var(--accent)">0</b> in view</span>
+    <span id="stMsWrap" style="display:none;align-items:center;gap:8px"><span class="sepdot">·</span><span id="stMs" class="muted"></span></span>
     <span class="sepdot">·</span>
     <button class="slink" id="stDrawer">Results</button>
     <button class="slink" id="stCount">Count</button>
@@ -58,20 +65,12 @@
   <div id="scale"><div id="scaleline"></div><span id="scaletxt">500 m</span></div>
 </div>
 
-<!-- 3. Bottom-Right Aerial Look Switcher -->
-<div id="lookpill" class="glass" title="Aerial color grade">
-  <button data-lk="crisp" class="on">Crisp</button>
-  <button data-lk="vivid">Vivid</button>
-  <button data-lk="dark">Dark</button>
-  <button data-lk="raw">Raw</button>
-</div>
-
-<!-- 4. Collapsible Results Drawer -->
+<!-- 3. Collapsible Results Drawer -->
 <aside id="drawer" class="glass">
   <div id="dhead">
     <div class="drow">
       <span style="font-weight:650;font-size:13px" id="dtitle">Results</span>
-      <button id="btnCloseDrawer" class="iconbtn" title="Close (Tab)">×</button>
+      <button id="btnCloseDrawer" class="iconbtn closebtn" title="Close (Tab)" aria-label="Close results">×</button>
     </div>
     <div class="drow">
       <span class="muted">Threshold <b id="thv" style="color:#fff">50%</b></span>
@@ -81,8 +80,7 @@
   </div>
   <div id="dbody"></div>
   <div id="dfoot">
-    <button id="openRefine" class="btn" style="flex:1">Refine</button>
-    <button id="openCount" class="btn accent" style="flex:1">Audit Count</button>
+    <button id="openCount" class="btn accent" style="flex:1">Count in Helsinki</button>
   </div>
 </aside>
 
@@ -98,55 +96,75 @@
   <button class="mp-x" id="mpClose" title="Close (Esc)">×</button>
 </div>
 
-<!-- Refine & Audited Count Modal -->
+<!-- City-Wide Count Modal -->
 <div id="modal">
   <div id="mbox">
     <div id="mhead">
-      <div class="tabs">
-        <button id="tabCnt" class="tab on">Audit Count</button>
-        <button id="tabRef" class="tab">Refine Search</button>
-      </div>
-      <button id="mclose" class="iconbtn" style="width:28px;height:28px;font-size:15px">×</button>
+      <div class="mtitle" id="mtitle">Count in Helsinki</div>
+      <button id="mclose" class="iconbtn closebtn" title="Close (Esc)" aria-label="Close">×</button>
     </div>
-    <div id="paneCnt" class="mpane on">
-      <div class="mbar">
-        <div>
-          <div style="display:flex;align-items:center;gap:10px">
-            <div class="bignum" id="cbig">0 ± 0</div>
-            <span class="tok a" id="cstatus">Tap true matches below</span>
-          </div>
-          <div class="muted" id="cci">Audits indexed candidates ≥12% (exact 95% CI lower bound) — updates live on every tap.</div>
-        </div>
-        <div style="display:flex;gap:6px;align-items:center">
-          <button id="cntCopy" class="btn accent">Done &amp; Copy</button>
-          <button id="cntMore" class="btn">+16 to tighten</button>
-        </div>
+    <div class="mbar">
+      <div class="mbar-top">
+        <div class="bignum" id="cbig">—</div>
+        <span class="tok a" id="cstatus">Tap every real match below</span>
       </div>
-      <div style="padding:8px 16px 0"><table class="st" id="ctbl"></table></div>
-      <div id="cntNewGrid" class="mgrid"></div>
-      <div id="cntOldWrap" style="display:none;border-top:1px solid var(--border);padding-top:4px">
-        <div id="cntOldGrid" class="mgrid"></div>
-      </div>
+      <div class="muted" id="cci">Sampling random objects across Helsinki…</div>
     </div>
-    <div id="paneRef" class="mpane">
-      <div class="mbar">
-        <div>
-          <b>Tap the true objects</b> <span class="muted">(unticked = negative · hover 🔍 for 2×)</span>
-          <div class="muted" id="refReady">0 YES · 12 NO</div>
-        </div>
-        <div style="display:flex;gap:6px;align-items:center">
-          <button id="refAllYes" class="btn">All YES</button>
-          <button id="refApply" class="btn accent">Apply &amp; Show Map</button>
-          <button id="refApplyMore" class="btn">Train +12</button>
-        </div>
-      </div>
-      <div id="refGrid" class="mgrid"></div>
+    <div class="mpane">
+      <div id="cntGrid" class="mgrid"></div>
+      <details id="cntDetails">
+        <summary>Breakdown &amp; 95% CI details</summary>
+        <div class="stwrap"><table class="st" id="ctbl"></table></div>
+        <div class="muted cnt-note" id="cntNote"></div>
+      </details>
+    </div>
+    <div id="mfoot">
+      <button id="cntCopy" class="btn" disabled>Copy result</button>
+      <button id="cntNext" class="btn accent">None of these →</button>
     </div>
   </div>
 </div>
+<!-- How It Works Modal -->
+<div id="helpModal">
+  <div id="helpBox">
+    <div id="helpHead">
+      <div>
+        <div class="htitle">Ctrl+F Helsinki</div>
+        <div class="muted" id="helpSub">564 km² · 5 cm/px</div>
+      </div>
+      <button id="helpClose" class="iconbtn closebtn" title="Close (Esc)" aria-label="Close">×</button>
+    </div>
+    <div id="helpList">
+      <div class="hrow">
+        <b>Search</b> — any object or color, e.g.
+        <button class="hq" data-q="red car" data-fly="24.8073,60.3699,17.8">red car</button> or
+        <span style="white-space:nowrap"><button class="hq" data-q="solar panels">solar panels</button>.</span>
+      </div>
+      <div class="hrow">
+        <b>Combine</b> — subtract with <code>-term</code> or join with <code>near</code> / <code>inside</code> / <code>not near</code>, e.g.
+        <button class="hq" data-q="boat near pier" data-fly="24.8325,60.1717,17.6">boat near pier</button>,
+        <span style="white-space:nowrap"><button class="hq" data-q="tennis court -red clay">tennis court -red clay</button>.</span>
+      </div>
+      <div class="hrow">
+        <b>Click any object</b> — zoom in and tap any car or roof for <b>Similar</b> search or live <b>+ Yes / − No</b> refinement.
+      </div>
+      <div class="hrow">
+        <b>Count</b> — tap ~20 sampled tiles for a human-verified city-wide count with an exact 95% CI.
+      </div>
+    </div>
+    <div id="helpFoot">
+      <span class="muted">Zero GPU · Zero VLM · 0-crate Rust</span>
+      <div class="hlinks">
+        <a href="https://lassetammela.fi" target="_blank" rel="noopener">Write-up ↗</a>
+        <a href="https://github.com/lasse610/ctrl-f-helsinki" target="_blank" rel="noopener">GitHub ↗</a>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="loupe"><img id="loupeImg" alt=""></div>
 
 <script>window.CTRLF_CONF = __CONF__;</script>
-<script type="module" src="/web/v11/dist/main.js"></script>
+<script type="module" src="/web/v27/dist/main.js"></script>
 </body>
 </html>

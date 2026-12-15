@@ -2,22 +2,27 @@
  * Ctrl+F Helsinki — Top-level application wiring.
  *
  * Strict module DAG:
- *   types.ts → geo.ts → api.ts / gl.ts / tiles.ts / overlay.ts / camera.ts / modals.ts → main.ts
+ *   types.ts → geo.ts → api.ts / gl.ts / tiles.ts / overlay.ts / camera.ts / modals.ts / viewport.ts → main.ts
  */
 
 import {
   applyThumb,
   fetchPickObject,
   fetchSearch,
-  fetchViewMatches,
-  fetchViewportPolys,
   prefetchThumbs,
   type SearchQuery,
 } from './api.js';
 import { CameraController } from './camera.js';
-import { llToScreen, mercViewportOffset, screenToLL, STARTERS, targetZoomForArea } from './geo.js';
+import {
+  isMobileViewport,
+  llToScreen,
+  mercViewportOffset,
+  screenToLL,
+  STARTERS,
+  targetZoomForArea,
+} from './geo.js';
 import { AerialCompositor, HeatRenderer } from './gl.js';
-import { AuditModal } from './modals.js';
+import { CountModal } from './modals.js';
 import {
   drawOverlay,
   hitTestMatch,
@@ -25,8 +30,8 @@ import {
   updateScaleBar,
 } from './overlay.js';
 import { TileManager } from './tiles.js';
+import { ViewportStore } from './viewport.js';
 import type {
-  AerialLook,
   AppConfig,
   Camera,
   JoinMeta,
@@ -50,6 +55,7 @@ const glCanvas = el<'canvas'>('glcv');
 const overlayCanvas = el<'canvas'>('mapcv');
 const overlayCtx = overlayCanvas.getContext('2d')!;
 
+const cmdWrap = el<'div'>('cmdwrap');
 const cmdBar = el<'div'>('cmdbar');
 const txtInput = el<'input'>('txt');
 const matchNav = el<'div'>('matchnav');
@@ -62,9 +68,13 @@ const stJoinL = el<'span'>('stJoinL');
 const stJoinRel = el<'span'>('stJoinRel');
 const stJoinR = el<'span'>('stJoinR');
 const stInView = el<'b'>('stInView');
+const stMsWrap = el<'span'>('stMsWrap');
+const stMs = el<'span'>('stMs');
 const stDrawerBtn = el<'button'>('stDrawer');
 const stCountBtn = el<'button'>('stCount');
 const exStrip = el<'div'>('exstrip');
+const helpModal = el<'div'>('helpModal');
+const helpSub = el<'div'>('helpSub');
 const drawer = el<'aside'>('drawer');
 const drawerTitle = el<'span'>('dtitle');
 const drawerBody = el<'div'>('dbody');
@@ -97,8 +107,10 @@ let isProb = false;
 let threshold = 0.5;
 let suggestedTh = 0.5;
 let serverTotalMatches = 0;
+let lastSearchMs = 0;
+let introTimer: number | null = null;
+let introActive = false;
 let candidates: MatchItem[] = [];
-let viewCandidates: MatchItem[] = [];
 let anchors: MatchItem[] = [];
 let joinMeta: JoinMeta | null = null;
 let heatF32: Float32Array = new Float32Array(0);
@@ -108,16 +120,9 @@ let activeMatchIdx = -1;
 let hoveredMatch: MatchItem | null = null;
 let hoveredVpObj: ViewportObject | null = null;
 let popTarget: MatchItem | ViewportObject | null = null;
-let vpPolys: ViewportObject[] = [];
-let vpSig = '';
-let viewMatchSig = '';
 let lastStatusSig = '';
 
 let searchAbort: AbortController | null = null;
-let vpAbort: AbortController | null = null;
-let viewMatchAbort: AbortController | null = null;
-let vpTimer: number | null = null;
-let viewMatchTimer: number | null = null;
 let toastTimer: number | null = null;
 
 // ── Render Loop & Subsystems ──────────────────────────────────────────────────
@@ -139,35 +144,39 @@ const tileManager = new TileManager(
   scheduleDraw,
 );
 
+const viewport = new ViewportStore(
+  () => cam,
+  (hoverCleared) => {
+    if (hoverCleared) hoveredVpObj = null;
+    syncTopBar();
+    scheduleDraw();
+  },
+);
+
 const camera = new CameraController(cam, overlayCanvas, {
-  onMove: scheduleDraw,
-  onIdle: scheduleViewportFetches,
-  onDragStart: closeMapPop,
+  onMove: () => {
+    scheduleDraw();
+    viewport.onMove(cam, camera.isFlying());
+  },
+  onIdle: () => viewport.onIdle(cam),
+  onDragStart: () => {
+    endIntro();
+    closeMapPop();
+  },
   onHover: handleMapHover,
   onClick: (sx, sy) => void handleMapClick(sx, sy),
-  onBeforeFlyTo: (lon, lat, endZ) => {
+  onBeforeFlyTo: (endLon, lat, endZ) => {
     tileManager.abortPendingBlocks();
-    if (endZ >= 15) tileManager.preloadShaft(lon, lat, Math.ceil(endZ) + 1);
+    if (endZ >= 15) tileManager.preloadShaft(endLon, lat, Math.ceil(endZ) + 1);
+    viewport.prefetch({ lon: endLon, lat, zoom: endZ, width: cam.width, height: cam.height });
   },
-  getDrawerOffsetPx: () => (drawer.classList.contains('open') ? 160 : 0),
+  getDrawerOffsetPx: () => (!isMobileViewport() && drawer.classList.contains('open') ? 160 : 0),
 });
 
-const auditModal = new AuditModal({
+const countModal = new CountModal({
   getQuery: currentQuery,
   getSid: () => activeSid,
   hasActiveSearch,
-  onApplyFeedback: async (pos, neg) => {
-    for (const id of pos) {
-      if (!posIds.includes(id)) posIds.push(id);
-      negIds = negIds.filter((x) => x !== id);
-    }
-    for (const id of neg) {
-      if (!negIds.includes(id)) negIds.push(id);
-      posIds = posIds.filter((x) => x !== id);
-    }
-    renderExampleStrip();
-    await runSearch({ autoFly: false });
-  },
   onToast: showToast,
 });
 
@@ -189,15 +198,8 @@ function formatScore(val: number): string {
   return `${val.toFixed(1)}σ`;
 }
 
-function visibleMatches(): MatchItem[] {
-  const byId = new Map<number, MatchItem>();
-  for (const c of candidates) {
-    if (itemScore(c) >= threshold) byId.set(c.id, c);
-  }
-  for (const c of viewCandidates) {
-    if (itemScore(c) >= threshold && !byId.has(c.id)) byId.set(c.id, c);
-  }
-  return [...byId.values()];
+function visibleMatches(): readonly MatchItem[] {
+  return viewport.visibleMatches();
 }
 
 function showToast(msg: string): void {
@@ -253,73 +255,6 @@ function resize(): void {
   scheduleDraw();
 }
 
-// ── Viewport Polygons & Viewport Matches ──────────────────────────────────────
-function scheduleViewportFetches(): void {
-  if (vpTimer !== null) window.clearTimeout(vpTimer);
-  vpTimer = window.setTimeout(() => void refreshViewportPolys(), 130);
-
-  if (viewMatchTimer !== null) window.clearTimeout(viewMatchTimer);
-  viewMatchTimer = window.setTimeout(() => void refreshViewMatches(), 160);
-}
-
-async function refreshViewportPolys(): Promise<void> {
-  if (cam.zoom < 17.6) {
-    if (vpPolys.length > 0) {
-      vpPolys = [];
-      hoveredVpObj = null;
-      scheduleDraw();
-    }
-    return;
-  }
-  const [l0, a1] = screenToLL(cam, 0, 0);
-  const [l1, a0] = screenToLL(cam, cam.width, cam.height);
-  const sig = `${l0.toFixed(4)},${a0.toFixed(4)},${l1.toFixed(4)},${a1.toFixed(4)}`;
-  if (sig === vpSig) return;
-  vpSig = sig;
-
-  vpAbort?.abort();
-  vpAbort = new AbortController();
-  try {
-    vpPolys = await fetchViewportPolys(l0, a0, l1, a1, vpAbort.signal);
-    scheduleDraw();
-  } catch {
-    // Aborted or transient network error.
-  }
-}
-
-async function refreshViewMatches(): Promise<void> {
-  if (!activeSid || cam.zoom < 14.5) {
-    if (viewCandidates.length > 0) {
-      viewCandidates = [];
-      scheduleDraw();
-    }
-    return;
-  }
-  const [l0, a1] = screenToLL(cam, 0, 0);
-  const [l1, a0] = screenToLL(cam, cam.width, cam.height);
-  const sig = `${activeSid}|${threshold.toFixed(2)}|${l0.toFixed(4)},${a0.toFixed(4)},${l1.toFixed(4)},${a1.toFixed(4)}`;
-  if (sig === viewMatchSig) return;
-  viewMatchSig = sig;
-
-  viewMatchAbort?.abort();
-  viewMatchAbort = new AbortController();
-  try {
-    viewCandidates = await fetchViewMatches(
-      activeSid,
-      l0,
-      a0,
-      l1,
-      a1,
-      threshold,
-      viewMatchAbort.signal,
-    );
-    syncTopBar();
-    scheduleDraw();
-  } catch {
-    // Aborted or transient network error.
-  }
-}
-
 // ── Search Lifecycle ──────────────────────────────────────────────────────────
 interface RunSearchOptions {
   autoFly?: boolean;
@@ -345,15 +280,14 @@ async function runSearch(opts: RunSearchOptions = {}): Promise<void> {
     isProb = meta.is_prob;
     suggestedTh = meta.suggested_th;
     serverTotalMatches = meta.total_matches;
+    lastSearchMs = meta.ms;
     candidates = meta.candidates;
-    viewCandidates = [];
-    viewMatchSig = '';
     anchors = meta.anchors ?? [];
     joinMeta = meta.join ?? null;
     heatF32 = nextHeat;
     heatCount = nextCount;
     activeMatchIdx = -1;
-    auditModal.resetSession();
+    countModal.resetSession();
 
     if (isProb) {
       thSlider.min = '0.05';
@@ -371,6 +305,7 @@ async function runSearch(opts: RunSearchOptions = {}): Promise<void> {
       thSlider.value = threshold.toFixed(1);
     }
     thLabel.textContent = formatScore(threshold);
+    viewport.setSearch(activeSid, candidates, isProb, threshold);
 
     heatRenderer.upload(heatF32, heatCount);
     void prefetchThumbs(candidates.slice(0, 80).map((c) => c.id));
@@ -389,8 +324,7 @@ async function runSearch(opts: RunSearchOptions = {}): Promise<void> {
       const top = candidates[0];
       camera.flyTo(top.lon, top.lat, targetZoomForArea(top.area), 620);
     } else {
-      void refreshViewMatches();
-      scheduleViewportFetches();
+      viewport.onIdle(cam);
     }
   } catch (err) {
     if ((err as Error).name !== 'AbortError') {
@@ -409,19 +343,20 @@ function clearSearch(): void {
   negIds = [];
   rareMode = false;
   candidates = [];
-  viewCandidates = [];
+  viewport.clearSearch();
   anchors = [];
   joinMeta = null;
   heatF32 = new Float32Array(0);
   heatCount = 0;
   serverTotalMatches = 0;
+  lastSearchMs = 0;
   activeMatchIdx = -1;
   hoveredMatch = null;
   txtInput.value = '';
   heatRenderer.clear();
   closeMapPop();
   setDrawerOpen(false);
-  auditModal.resetSession();
+  countModal.resetSession();
   renderExampleStrip();
   syncTopBar(true);
   scheduleDraw();
@@ -463,7 +398,7 @@ function syncTopBar(force = false): void {
   const total = active ? Math.max(inView, countTotalMatches(matches)) : 0;
   const drawerOpen = drawer.classList.contains('open');
   const joinSig = joinMeta ? `${joinMeta.lhs}|${joinMeta.rel}|${joinMeta.dist_m}|${joinMeta.rhs}` : '';
-  const sig = `${active}|${matches.length}|${total}|${activeMatchIdx}|${inView}|${drawerOpen}|${joinSig}`;
+  const sig = `${active}|${matches.length}|${total}|${activeMatchIdx}|${inView}|${drawerOpen}|${joinSig}|${Math.round(lastSearchMs)}`;
   if (!force && sig === lastStatusSig) return;
   lastStatusSig = sig;
 
@@ -487,6 +422,12 @@ function syncTopBar(force = false): void {
   }
 
   stInView.textContent = inView.toLocaleString();
+  if (lastSearchMs > 0) {
+    stMsWrap.style.display = 'inline-flex';
+    stMs.textContent = `${Math.round(lastSearchMs)} ms`;
+  } else {
+    stMsWrap.style.display = 'none';
+  }
   stDrawerBtn.classList.toggle('on', drawerOpen);
 }
 
@@ -591,6 +532,7 @@ function renderDrawer(): void {
     card.append(img, acts, meta);
     card.onclick = () => {
       activeMatchIdx = idx;
+      if (isMobileViewport()) setDrawerOpen(false);
       camera.flyTo(m.lon, m.lat, targetZoomForArea(m.area), 500);
       renderDrawer();
       syncTopBar(true);
@@ -630,9 +572,17 @@ function openMapPop(target: MatchItem | ViewportObject, sx: number, sy: number):
   applyThumb(mpImg, target.id);
   const scorePart = 'score' in target ? ` · ${formatScore(itemScore(target))}` : '';
   mpLbl.textContent = `${Math.round(target.area)} m²${scorePart}`;
-  mapPop.style.left = `${Math.max(140, Math.min(cam.width - 140, sx))}px`;
-  mapPop.style.top = `${Math.max(76, sy - 14)}px`;
   mapPop.style.display = 'flex';
+  const halfW = mapPop.offsetWidth / 2;
+  const popH = mapPop.offsetHeight;
+  const left = Math.max(halfW + 8, Math.min(cam.width - halfW - 8, sx));
+  const aboveTop = sy - 14;
+  const top =
+    aboveTop - popH < 64
+      ? Math.min(cam.height - 16, sy + 18 + popH)
+      : Math.min(cam.height - 16, aboveTop);
+  mapPop.style.left = `${left}px`;
+  mapPop.style.top = `${top}px`;
   scheduleDraw();
 }
 
@@ -650,7 +600,7 @@ function handleMapHover(sx: number, sy: number, onCanvas: boolean): void {
   }
   const mHit = hitTestMatch(cam, visibleMatches(), sx, sy);
   const [lon, lat] = screenToLL(cam, sx, sy);
-  const vpHit = mHit ? null : hitTestViewportPoly(cam, vpPolys, lon, lat);
+  const vpHit = mHit ? null : hitTestViewportPoly(cam, viewport.hoverPolys(), lon, lat);
 
   if (mHit?.id !== hoveredMatch?.id || vpHit?.id !== hoveredVpObj?.id) {
     hoveredMatch = mHit;
@@ -662,7 +612,7 @@ function handleMapHover(sx: number, sy: number, onCanvas: boolean): void {
   const hovered = mHit ?? vpHit;
   if (hovered) {
     hoverPill.textContent = mHit
-      ? `${formatScore(itemScore(mHit))} · ${Math.round(mHit.area)} m²`
+      ? `${formatScore(itemScore(mHit))} · ${Math.round(mHit.area)} m² · click to refine`
       : `${Math.round(hovered.area)} m² · click to search`;
     hoverPill.style.left = `${sx + 14}px`;
     hoverPill.style.top = `${sy - 12}px`;
@@ -673,13 +623,14 @@ function handleMapHover(sx: number, sy: number, onCanvas: boolean): void {
 }
 
 async function handleMapClick(sx: number, sy: number): Promise<void> {
+  endIntro();
   const mHit = hitTestMatch(cam, visibleMatches(), sx, sy);
   if (mHit) {
     openMapPop(mHit, sx, sy);
     return;
   }
   const [lon, lat] = screenToLL(cam, sx, sy);
-  const vpHit = hitTestViewportPoly(cam, vpPolys, lon, lat);
+  const vpHit = hitTestViewportPoly(cam, viewport.hoverPolys(), lon, lat);
   if (vpHit) {
     openMapPop(vpHit, sx, sy);
     return;
@@ -698,6 +649,7 @@ function initStarterPills(): void {
     btn.className = 'qpill';
     btn.textContent = s.label;
     btn.onclick = () => {
+      endIntro();
       posIds = [];
       negIds = [];
       rareMode = Boolean(s.rare);
@@ -710,9 +662,91 @@ function initStarterPills(): void {
   }
 }
 
+function setHelpOpen(open: boolean): void {
+  if (open) endIntro();
+  helpModal.classList.toggle('open', open);
+}
+
+const DEFAULT_PLACEHOLDER = 'Find anything in Helsinki…';
+const INTRO_EXAMPLES = ['red car', 'boat near pier', 'tennis court -red clay'];
+
+function endIntro(): void {
+  if (!introActive) return;
+  introActive = false;
+  if (introTimer !== null) {
+    window.clearTimeout(introTimer);
+    introTimer = null;
+  }
+  txtInput.placeholder = DEFAULT_PLACEHOLDER;
+  cmdWrap.classList.remove('hero-init', 'hero');
+  try {
+    window.localStorage.setItem('ctrlf_intro_seen', '1');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function startFirstVisitIntro(force: boolean): void {
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  if (reduced) return;
+  let seen = false;
+  try {
+    seen = window.localStorage.getItem('ctrlf_intro_seen') === '1';
+  } catch {
+    seen = false;
+  }
+  if (seen && !force) return;
+
+  introActive = true;
+  cmdWrap.classList.add('hero-init', 'hero');
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => cmdWrap.classList.remove('hero-init'));
+  });
+
+  let exIdx = 0;
+  let chIdx = 0;
+  let erasing = false;
+
+  const tick = () => {
+    if (!introActive) return;
+    const word = INTRO_EXAMPLES[exIdx];
+    if (!erasing) {
+      chIdx++;
+      txtInput.placeholder = `${word.slice(0, chIdx)}|`;
+      if (chIdx < word.length) {
+        introTimer = window.setTimeout(tick, 52);
+      } else {
+        txtInput.placeholder = word;
+        erasing = true;
+        introTimer = window.setTimeout(tick, 880);
+      }
+    } else {
+      chIdx--;
+      if (chIdx > 0) {
+        txtInput.placeholder = `${word.slice(0, chIdx)}|`;
+        introTimer = window.setTimeout(tick, 24);
+      } else {
+        txtInput.placeholder = '';
+        erasing = false;
+        exIdx++;
+        if (exIdx >= INTRO_EXAMPLES.length) {
+          introTimer = window.setTimeout(endIntro, 180);
+        } else {
+          introTimer = window.setTimeout(tick, 200);
+        }
+      }
+    }
+  };
+  introTimer = window.setTimeout(tick, 550);
+}
+
 txtInput.addEventListener('input', () => {
+  endIntro();
   clearBtn.classList.toggle('on', hasActiveSearch() || txtInput.value.length > 0);
 });
+
+overlayCanvas.addEventListener('wheel', () => endIntro(), { passive: true });
+overlayCanvas.addEventListener('touchstart', () => endIntro(), { passive: true });
 
 txtInput.addEventListener('keydown', (e) => {
   if (e.key !== 'Enter') return;
@@ -726,6 +760,7 @@ txtInput.addEventListener('keydown', (e) => {
     stepMatch(e.shiftKey ? -1 : 1);
     return;
   }
+  if (isMobileViewport()) txtInput.blur();
   rareMode = false;
   lastText = typed;
   void runSearch({ autoFly: true });
@@ -735,31 +770,50 @@ el<'button'>('prevMatch').onclick = () => stepMatch(-1);
 el<'button'>('nextMatch').onclick = () => stepMatch(1);
 clearBtn.onclick = () => clearSearch();
 stDrawerBtn.onclick = () => setDrawerOpen(!drawer.classList.contains('open'));
-stCountBtn.onclick = () => auditModal.open('cnt');
+stCountBtn.onclick = () => {
+  if (isMobileViewport()) setDrawerOpen(false);
+  countModal.open();
+};
+el<'button'>('btnHelp').onclick = () => setHelpOpen(true);
+el<'button'>('helpClose').onclick = () => setHelpOpen(false);
+helpModal.onclick = (e) => {
+  if (e.target === helpModal) setHelpOpen(false);
+};
+for (const btn of document.querySelectorAll<HTMLButtonElement>('#helpModal .hq')) {
+  btn.onclick = () => {
+    const q = btn.dataset.q ?? '';
+    const flyRaw = btn.dataset.fly;
+    const fly = flyRaw
+      ? (flyRaw.split(',').map(Number) as [number, number, number])
+      : undefined;
+    setHelpOpen(false);
+    posIds = [];
+    negIds = [];
+    rareMode = false;
+    lastText = q;
+    txtInput.value = q;
+    renderExampleStrip();
+    void runSearch({ flyTarget: fly, autoFly: !fly });
+  };
+}
 el<'button'>('btnCloseDrawer').onclick = () => setDrawerOpen(false);
-el<'button'>('openRefine').onclick = () => auditModal.open('ref');
-el<'button'>('openCount').onclick = () => auditModal.open('cnt');
+el<'button'>('openCount').onclick = () => {
+  if (isMobileViewport()) setDrawerOpen(false);
+  countModal.open();
+};
 
 thSlider.addEventListener('input', () => {
   threshold = parseFloat(thSlider.value);
+  viewport.setThreshold(threshold);
   thLabel.textContent = formatScore(threshold);
   renderDrawer();
   syncTopBar(true);
   scheduleDraw();
-  scheduleViewportFetches();
+  viewport.onIdle(cam);
 });
 
 el<'button'>('zin').onclick = () => camera.glideZoom(1.0, cam.width / 2, cam.height / 2);
 el<'button'>('zout').onclick = () => camera.glideZoom(-1.0, cam.width / 2, cam.height / 2);
-
-for (const btn of document.querySelectorAll<HTMLButtonElement>('#lookpill button')) {
-  btn.onclick = () => {
-    aerialCompositor.setLook(btn.dataset.lk as AerialLook);
-    for (const b of document.querySelectorAll('#lookpill button')) {
-      b.classList.toggle('on', b === btn);
-    }
-  };
-}
 
 el<'button'>('mpPos').onclick = (e) => {
   e.stopPropagation();
@@ -801,12 +855,19 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape') {
-    if (auditModal.isOpen()) auditModal.close();
+    if (helpModal.classList.contains('open')) setHelpOpen(false);
+    else if (countModal.isOpen()) countModal.close();
     else if (popTarget) closeMapPop();
+    else if (drawer.classList.contains('open')) setDrawerOpen(false);
     else if (hasActiveSearch()) clearSearch();
     return;
   }
-  if (e.key === 'Tab' && hasActiveSearch() && !auditModal.isOpen()) {
+  if (e.key === '?' && document.activeElement !== txtInput) {
+    e.preventDefault();
+    setHelpOpen(!helpModal.classList.contains('open'));
+    return;
+  }
+  if (e.key === 'Tab' && hasActiveSearch() && !countModal.isOpen()) {
     e.preventDefault();
     setDrawerOpen(!drawer.classList.contains('open'));
     return;
@@ -820,14 +881,18 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('resize', resize);
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
-aerialCompositor.setLook('crisp');
+helpSub.textContent = `${CONF.nObjects.toLocaleString()} objects · 564 km² · 5 cm/px`;
 initStarterPills();
+syncTopBar(true);
 resize();
 tileManager.preloadOverview();
 
-const initialQuery = new URLSearchParams(window.location.search).get('q');
+const params = new URLSearchParams(window.location.search);
+const initialQuery = params.get('q');
 if (initialQuery) {
   lastText = initialQuery.trim();
   txtInput.value = lastText;
   void runSearch({ autoFly: true });
+} else {
+  startFirstVisitIntro(params.get('intro') === '1');
 }

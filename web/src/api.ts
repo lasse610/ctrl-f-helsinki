@@ -7,7 +7,6 @@ import type {
   DecodedSearch,
   LonLat,
   MatchItem,
-  RefineTile,
   SearchMeta,
   ViewportObject,
 } from './types.js';
@@ -149,34 +148,52 @@ export async function fetchViewMatches(
   signal?: AbortSignal,
 ): Promise<MatchItem[]> {
   const url =
-    `/view_matches?sid=${encodeURIComponent(sid)}` +
+    `/view_matches_bin?sid=${encodeURIComponent(sid)}` +
     `&lon0=${lon0.toFixed(6)}&lat0=${lat0.toFixed(6)}` +
     `&lon1=${lon1.toFixed(6)}&lat1=${lat1.toFixed(6)}` +
     `&th=${threshold.toFixed(3)}`;
   const res = await fetch(url, { signal });
   if (!res.ok) return [];
-  const data = (await res.json()) as { candidates?: MatchItem[] };
-  return data.candidates ?? [];
+  const buf = await res.arrayBuffer();
+  const dv = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+  const items: MatchItem[] = [];
+
+  let off = 0;
+  while (off + 41 <= bytes.length) {
+    const id = dv.getUint32(off, true);
+    const lon = dv.getFloat32(off + 4, true);
+    const lat = dv.getFloat32(off + 8, true);
+    const area = dv.getFloat32(off + 12, true);
+    const score = dv.getFloat32(off + 16, true);
+    const probRaw = dv.getFloat32(off + 20, true);
+    const bbox_wgs: [number, number, number, number] = [
+      dv.getFloat32(off + 24, true),
+      dv.getFloat32(off + 28, true),
+      dv.getFloat32(off + 32, true),
+      dv.getFloat32(off + 36, true),
+    ];
+    off += 40;
+    const { poly, next } = decodeQuantPoly(bytes, off, bbox_wgs);
+    off = next;
+    items.push({
+      id,
+      lon,
+      lat,
+      area,
+      score,
+      prob: Number.isNaN(probRaw) ? null : probRaw,
+      bbox_wgs,
+      poly,
+    });
+  }
+  return items;
 }
 
 export async function fetchPickObject(lon: number, lat: number): Promise<MatchItem | null> {
   const res = await fetch(`/pick?lon=${lon.toFixed(6)}&lat=${lat.toFixed(6)}`);
   if (!res.ok) return null;
   return (await res.json()) as MatchItem;
-}
-
-export async function fetchRefineTiles(
-  sid: string,
-  q: SearchQuery,
-  seenIds: readonly number[],
-): Promise<RefineTile[]> {
-  const params = buildSearchParams(q);
-  if (sid) params.set('sid', sid);
-  for (const id of seenIds) params.append('seen', String(id));
-  const res = await fetch('/sample_refine?' + params.toString());
-  if (!res.ok) return [];
-  const data = (await res.json()) as { tiles?: Omit<RefineTile, 'state'>[] };
-  return (data.tiles ?? []).map((t) => ({ ...t, state: 0 }));
 }
 
 export async function fetchCountInit(sid: string, q: SearchQuery): Promise<CountSession | null> {

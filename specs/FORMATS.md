@@ -142,4 +142,4 @@ All binary endpoints return `application/octet-stream` with little-endian framin
   `[u32 meta_len][u32 n_heat][u32 poly_len][meta_json][6×f32 heat_hdr (if n_heat>0)][n_heat × 5 B (u16 qx, u16 qy, u8 qsc)][poly_bytes (u8 nv, u8[2*nv])]`.
 - **`/viewport_polys.bin?lon0=&lat0=&lon1=&lat1=`** (`7.7×` smaller raw than JSON):
   Repeated `[u32 id][7×f32 lon,lat,area,x0,y0,x1,y1][u8 nv][u8[2*nv] poly_q]`.
-- JSON endpoints (`/search`, `/view_matches`, `/viewport_polys`, `/pick`, `/sample_refine`, `/count_init`, `/count_draw`) remain available for CLI inspection and scripting.
+- JSON endpoints (`/search`, `/view_matches`, `/viewport_polys`, `/pick`, `/count_init`, `/count_draw`) remain available for CLI inspection and scripting (alongside binary `/search_bin`, `/view_matches_bin`, and `/viewport_polys.bin`).

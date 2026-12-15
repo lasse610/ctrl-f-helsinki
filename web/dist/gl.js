@@ -5,12 +5,6 @@
  * 2. `HeatRenderer` — WebGL2 bioluminescent point-splat heatmap over 15k pre-projected points.
  */
 import { mercViewportOffset } from './geo.js';
-export const AERIAL_LOOK_FILTERS = {
-    crisp: 'brightness(1.06) contrast(1.08) saturate(1.12)',
-    vivid: 'brightness(1.12) contrast(1.12) saturate(1.26)',
-    dark: 'brightness(0.76) contrast(1.14) saturate(0.90)',
-    raw: 'none',
-};
 function compileProgram(gl, vsSource, fsSource) {
     const compile = (type, src) => {
         const shader = gl.createShader(type);
@@ -98,9 +92,6 @@ export class AerialCompositor {
         this.canvas.height = pixelHeight;
         if (this.ctx2d)
             this.ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
-    setLook(look) {
-        this.canvas.style.filter = AERIAL_LOOK_FILTERS[look];
     }
     beginFrame() {
         if (this.gl && this.prog && this.quadBuf) {

@@ -6,14 +6,7 @@
  */
 
 import { mercViewportOffset } from './geo.js';
-import type { AerialLook, Camera, TileEntry } from './types.js';
-
-export const AERIAL_LOOK_FILTERS: Record<AerialLook, string> = {
-  crisp: 'brightness(1.06) contrast(1.08) saturate(1.12)',
-  vivid: 'brightness(1.12) contrast(1.12) saturate(1.26)',
-  dark: 'brightness(0.76) contrast(1.14) saturate(0.90)',
-  raw: 'none',
-};
+import type { Camera, TileEntry } from './types.js';
 
 function compileProgram(
   gl: WebGL2RenderingContext,
@@ -112,10 +105,6 @@ export class AerialCompositor {
     this.canvas.width = pixelWidth;
     this.canvas.height = pixelHeight;
     if (this.ctx2d) this.ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
-  }
-
-  setLook(look: AerialLook): void {
-    this.canvas.style.filter = AERIAL_LOOK_FILTERS[look];
   }
 
   beginFrame(): void {

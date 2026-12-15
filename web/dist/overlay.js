@@ -2,7 +2,7 @@
  * Pure 2D vector overlay renderer and screen-space hit-testing:
  * metro border, neighborhood labels, search matches, spatial-join anchors, and hover outlines.
  */
-import { chaikinSmooth, llToScreen, metersPerPixel, metersToPx, PLACES, pointInPoly, } from './geo.js';
+import { chaikinSmooth, HOVER_POLY_MIN_ZOOM, llToScreen, metersPerPixel, metersToPx, PLACES, pointInPoly, } from './geo.js';
 export function drawOverlay(ctx, scene) {
     const { cam } = scene;
     ctx.clearRect(0, 0, cam.width, cam.height);
@@ -95,7 +95,7 @@ export function hitTestMatch(cam, matches, sx, sy) {
     return best;
 }
 export function hitTestViewportPoly(cam, vpPolys, lon, lat) {
-    if (cam.zoom < 17.6 || vpPolys.length === 0)
+    if (cam.zoom < HOVER_POLY_MIN_ZOOM || vpPolys.length === 0)
         return null;
     let best = null;
     for (const obj of vpPolys) {

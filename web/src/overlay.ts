@@ -5,6 +5,7 @@
 
 import {
   chaikinSmooth,
+  HOVER_POLY_MIN_ZOOM,
   llToScreen,
   metersPerPixel,
   metersToPx,
@@ -138,7 +139,7 @@ export function hitTestViewportPoly(
   lon: number,
   lat: number,
 ): ViewportObject | null {
-  if (cam.zoom < 17.6 || vpPolys.length === 0) return null;
+  if (cam.zoom < HOVER_POLY_MIN_ZOOM || vpPolys.length === 0) return null;
   let best: ViewportObject | null = null;
   for (const obj of vpPolys) {
     const [x0, y0, x1, y1] = obj.bbox_wgs;

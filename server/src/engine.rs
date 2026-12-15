@@ -2,15 +2,15 @@
 //!
 //! Architecture (single source of truth):
 //!   - Every `/search` compiles and spatially deduplicates ONE canonical `QuerySession(sid)`.
-//!   - `/view_matches`, `/sample_refine`, and `/count_init` all read from that exact session,
-//!     so zoomed-out pinpoints, zoomed-in silhouettes, Refine cards, and Count strata never drift.
+//!   - `/view_matches_bin`, `/view_matches`, and `/count_init` all read from that exact session,
+//!     so zoomed-out pinpoints, zoomed-in silhouettes, and Count strata never drift.
 //!   - Stage-2 scorers (`Text+QE`, `ColorAttr`, `Visual`) and parsers live in `scorer.rs`;
 //!     semi-supervised `+Yes/-No` foreground refinement lives in `refine.rs`;
 //!     Neyman-stratified counting lives in `count.rs`; HTTP wire encoding lives in `wire.rs`.
 
 use crate::cfobj::{CfObj, FULL_DIMS, PCA_DIMS, Stage1Calib, Stage1Filter, Stage1Strata, WHITEN_INV_RIDGE};
 use crate::cftxt::Siglip2Text;
-use crate::count::{CountDrawResponse, CountInitResponse, CountStore, XorShift64};
+use crate::count::{CountDrawResponse, CountInitResponse, CountStore};
 use crate::geo::{SpatialGrid, Tm35Affine, point_in_poly_f64, tm35_to_wgs84, wgs84_to_tm35};
 use crate::pool::ThreadPool;
 use crate::refine::{
@@ -86,14 +86,6 @@ pub struct SearchResponse {
     pub heat: Vec<[f32; 3]>, // [lon, lat, score]
 }
 
-#[derive(Clone, Debug)]
-pub struct RefineTile {
-    pub id: usize,
-    pub area: f32,
-    pub score: f32,
-    pub prob: Option<f32>,
-}
-
 /// Public read-only summary of loaded bundles for client bootstrap (keeps `CfObj` internals private).
 #[derive(Clone, Copy, Debug)]
 pub struct EngineConfigInfo {
@@ -103,7 +95,10 @@ pub struct EngineConfigInfo {
     pub year: u32,
 }
 
-/// Canonical deduplicated query result shared across map viewport, Refine, and Count.
+/// Max cached exact viewport scores per `QuerySession` (~512 KB worst case).
+const MAX_VP_SCORE_CACHE: usize = 64_000;
+
+/// Canonical deduplicated query result shared across map viewports and Count.
 struct QuerySession {
     sid: String,
     label: String,
@@ -118,6 +113,7 @@ struct QuerySession {
     suggested_th: f32,
     anchors: Vec<MatchItem>,
     join: Option<JoinMeta>,
+    vp_score_cache: HashMap<u32, f32>,
 }
 
 pub struct QueryEngine {
@@ -385,22 +381,17 @@ impl QueryEngine {
                 .into_iter()
                 .filter(|&id| {
                     let idx = id as usize;
-                    if !self.is_in_border(idx) {
-                        return false;
+                    self.is_in_border(idx) && {
+                        let a = meta[idx].area_m2;
+                        a >= min_area && a <= max_area
                     }
-                    let a = meta[idx].area_m2;
-                    a >= min_area && a <= max_area
                 })
                 .collect();
             if vp_ids.is_empty() {
                 return Vec::new();
             }
-            let vp_sc = scorer.score_ids(&self.db, &self.pool, &vp_ids);
-            let mut hits: Vec<(u32, f32)> = vp_ids
-                .into_iter()
-                .zip(vp_sc)
-                .filter(|&(_, s)| s >= cutoff)
-                .collect();
+
+            let mut hits = self.score_viewport_cached(sid, &scorer, vp_ids, cutoff);
             hits.sort_by(|a, b| b.1.total_cmp(&a.1));
             let ord_ids: Vec<u32> = hits.iter().map(|&(id, _)| id).collect();
             let ord_sc: Vec<f32> = hits.iter().map(|&(_, s)| s).collect();
@@ -418,6 +409,56 @@ impl QueryEngine {
             return Vec::new();
         };
         self.slice_session_in_box(sess, xmin, ymin, xmax, ymax, cutoff)
+    }
+
+    /// Score `vp_ids` against `scorer`, reusing exact per-object scores cached on `sid`
+    /// while keeping SIMD scoring completely outside the `q_sessions` mutex.
+    fn score_viewport_cached(
+        &self,
+        sid: &str,
+        scorer: &QueryScorer,
+        vp_ids: Vec<u32>,
+        cutoff: f32,
+    ) -> Vec<(u32, f32)> {
+        let mut hits: Vec<(u32, f32)> = Vec::new();
+        let mut missing: Vec<u32> = Vec::new();
+        {
+            let q = self.q_sessions.lock().unwrap();
+            if let Some(sess) = q.iter().find(|s| s.sid == sid) {
+                for id in vp_ids {
+                    if let Some(&sc) = sess.vp_score_cache.get(&id) {
+                        if sc >= cutoff {
+                            hits.push((id, sc));
+                        }
+                    } else {
+                        missing.push(id);
+                    }
+                }
+            } else {
+                missing = vp_ids;
+            }
+        }
+        if missing.is_empty() {
+            return hits;
+        }
+
+        let missing_sc = scorer.score_ids(&self.db, &self.pool, &missing);
+        {
+            let mut q = self.q_sessions.lock().unwrap();
+            if let Some(sess) = q.iter_mut().find(|s| s.sid == sid) {
+                if sess.vp_score_cache.len() + missing.len() <= MAX_VP_SCORE_CACHE {
+                    for (&id, &sc) in missing.iter().zip(&missing_sc) {
+                        sess.vp_score_cache.insert(id, sc);
+                    }
+                }
+            }
+        }
+        for (id, sc) in missing.into_iter().zip(missing_sc) {
+            if sc >= cutoff {
+                hits.push((id, sc));
+            }
+        }
+        hits
     }
 
     fn slice_session_in_box(
@@ -444,95 +485,6 @@ impl QueryEngine {
             }
         }
         out
-    }
-
-    pub fn sample_refine(&self, sid: &str, seen_ids: &[usize]) -> Vec<RefineTile> {
-        let q = self.q_sessions.lock().unwrap();
-        let Some(sess) = q.iter().find(|s| s.sid == sid) else {
-            return Vec::new();
-        };
-        let meta = self.db.meta();
-        let mut seen: HashSet<usize> = seen_ids.iter().copied().collect();
-        let mut rng = XorShift64::from_clock();
-        let mut chosen: Vec<(usize, f32)> = Vec::new();
-
-        if sess.is_prob {
-            for (bi, (lo, hi, want)) in [(0.80f32, 1.01f32, 4usize), (0.45, 0.80, 4), (0.18, 0.45, 4)]
-                .into_iter()
-                .enumerate()
-            {
-                let mut pool: Vec<usize> = sess
-                    .scores
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &s)| s >= lo && s < hi)
-                    .map(|(k, _)| k)
-                    .collect();
-                rng.shuffle(&mut pool);
-                let mut got = 0;
-                for k in pool {
-                    let oi = sess.ids[k] as usize;
-                    if seen.insert(oi) {
-                        chosen.push((oi, sess.scores[k]));
-                        got += 1;
-                        if got >= want {
-                            break;
-                        }
-                    }
-                }
-                if got < want {
-                    if let Some(s1) = &sess.s1_strata {
-                        let mut rpool = s1.samples[bi].clone();
-                        rng.shuffle(&mut rpool);
-                        for (id, sv) in rpool {
-                            let oi = id as usize;
-                            if seen.insert(oi) {
-                                chosen.push((oi, sv));
-                                got += 1;
-                                if got >= want {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if chosen.len() < 12 {
-            for (a_i, b_i, want) in [(0usize, 40usize, 4usize), (40, 300, 4), (300, 1500, 4)] {
-                let hi = b_i.min(sess.ids.len());
-                if a_i >= hi {
-                    continue;
-                }
-                let mut pool: Vec<usize> = (a_i..hi).collect();
-                rng.shuffle(&mut pool);
-                let mut got = 0;
-                for k in pool {
-                    let oi = sess.ids[k] as usize;
-                    if seen.insert(oi) {
-                        chosen.push((oi, sess.scores[k]));
-                        got += 1;
-                        if got >= want || chosen.len() >= 12 {
-                            break;
-                        }
-                    }
-                }
-                if chosen.len() >= 12 {
-                    break;
-                }
-            }
-        }
-        chosen.sort_by(|a, b| b.1.total_cmp(&a.1));
-        chosen.truncate(12);
-        chosen
-            .into_iter()
-            .map(|(oi, sv)| RefineTile {
-                id: oi,
-                area: (meta[oi].area_m2 * 10.0).round() * 0.1,
-                score: sv,
-                prob: if sess.is_prob { Some(sv) } else { None },
-            })
-            .collect()
     }
 
     pub fn count_init(&self, sid: &str) -> Option<CountInitResponse> {
@@ -1037,6 +989,7 @@ impl QueryEngine {
                 suggested_th: if raw.is_prob { 0.50 } else { 4.5 },
                 anchors: raw.anchors,
                 join: raw.join,
+                vp_score_cache: HashMap::new(),
             };
         }
         let mut ord: Vec<usize> = (0..raw.ids.len())
@@ -1062,6 +1015,7 @@ impl QueryEngine {
             suggested_th,
             anchors,
             join: raw.join,
+            vp_score_cache: HashMap::new(),
         }
     }
 

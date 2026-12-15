@@ -2,7 +2,6 @@
 
 export type LonLat = [number, number];
 export type BBoxWgs = [number, number, number, number];
-export type AerialLook = 'crisp' | 'vivid' | 'dark' | 'raw';
 
 export interface AppConfig {
   bounds: BBoxWgs;
@@ -65,14 +64,6 @@ export interface DecodedSearch {
   /** Pre-projected Web Mercator triples `[mx, my, score]` ready for WebGL2 upload. */
   heatF32: Float32Array;
   heatCount: number;
-}
-
-export interface RefineTile {
-  id: number;
-  area: number;
-  score: number;
-  prob: number | null;
-  state: 0 | 1;
 }
 
 export interface CountStratum {
